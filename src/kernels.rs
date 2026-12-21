@@ -1,0 +1,328 @@
+//! Safe Rust wrappers over the pure C11 SSM & Reversible kernels.
+//!
+//! Boundary discipline: all slice lengths are validated in Rust before
+//! crossing the `extern "C"` FFI boundary.
+
+use anyhow::{ensure, Result};
+
+extern "C" {
+    fn bssm_rmsnorm_f32(out: *mut f32, x: *const f32, weight: *const f32, n: usize, eps: f32);
+    fn bssm_matvec_f32(out: *mut f32, weight: *const f32, x: *const f32, rows: usize, cols: usize);
+    fn bssm_silu_f32(out: *mut f32, x: *const f32, n: usize);
+    fn bssm_conv1d_step_f32(
+        out: *mut f32,
+        conv_state: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        d_inner: usize,
+        d_conv: usize,
+    );
+    fn bssm_mamba_scan_step_f32(
+        y: *mut f32,
+        ssm_state: *mut f32,
+        x: *const f32,
+        dt_raw: *const f32,
+        a_log: *const f32,
+        b: *const f32,
+        c: *const f32,
+        d_skip: *const f32,
+        d_inner: usize,
+        d_state: usize,
+    );
+    fn bssm_reversible_couple_f32(
+        y1: *mut f32,
+        y2: *mut f32,
+        x1: *const f32,
+        x2: *const f32,
+        f_x2: *const f32,
+        g_y1: *const f32,
+        half_dim: usize,
+    );
+    fn bssm_reversible_uncouple_f32(
+        x1: *mut f32,
+        x2: *mut f32,
+        y1: *const f32,
+        y2: *const f32,
+        f_x2: *const f32,
+        g_y1: *const f32,
+        half_dim: usize,
+    );
+}
+
+pub fn rmsnorm_f32(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<()> {
+    let n = x.len();
+    ensure!(out.len() == n && weight.len() == n, "rmsnorm_f32 length mismatch");
+    unsafe { bssm_rmsnorm_f32(out.as_mut_ptr(), x.as_ptr(), weight.as_ptr(), n, eps) };
+    Ok(())
+}
+
+pub fn matvec_f32(out: &mut [f32], weight: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<()> {
+    ensure!(out.len() == rows, "matvec_f32 out length != rows");
+    ensure!(x.len() == cols, "matvec_f32 x length != cols");
+    ensure!(weight.len() == rows * cols, "matvec_f32 weight length != rows * cols");
+    unsafe { bssm_matvec_f32(out.as_mut_ptr(), weight.as_ptr(), x.as_ptr(), rows, cols) };
+    Ok(())
+}
+
+pub fn silu_f32(out: &mut [f32], x: &[f32]) -> Result<()> {
+    ensure!(out.len() == x.len(), "silu_f32 length mismatch");
+    unsafe { bssm_silu_f32(out.as_mut_ptr(), x.as_ptr(), x.len()) };
+    Ok(())
+}
+
+pub fn conv1d_step_f32(
+    out: &mut [f32],
+    conv_state: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    d_inner: usize,
+    d_conv: usize,
+) -> Result<()> {
+    ensure!(d_conv >= 2, "d_conv must be >= 2");
+    ensure!(out.len() == d_inner && x.len() == d_inner, "conv1d_step_f32 io length mismatch");
+    ensure!(
+        conv_state.len() == d_inner * (d_conv - 1),
+        "conv1d_step_f32 conv_state length mismatch"
+    );
+    ensure!(weight.len() == d_inner * d_conv, "conv1d_step_f32 weight length mismatch");
+    let bias_ptr = match bias {
+        Some(b) => {
+            ensure!(b.len() == d_inner, "conv1d_step_f32 bias length mismatch");
+            b.as_ptr()
+        }
+        None => std::ptr::null(),
+    };
+    unsafe {
+        bssm_conv1d_step_f32(
+            out.as_mut_ptr(),
+            conv_state.as_mut_ptr(),
+            x.as_ptr(),
+            weight.as_ptr(),
+            bias_ptr,
+            d_inner,
+            d_conv,
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mamba_scan_step_f32(
+    y: &mut [f32],
+    ssm_state: &mut [f32],
+    x: &[f32],
+    dt_raw: &[f32],
+    a_log: &[f32],
+    b: &[f32],
+    c: &[f32],
+    d_skip: Option<&[f32]>,
+    d_inner: usize,
+    d_state: usize,
+) -> Result<()> {
+    ensure!(
+        y.len() == d_inner && x.len() == d_inner && dt_raw.len() == d_inner,
+        "mamba_scan_step_f32 d_inner length mismatch"
+    );
+    ensure!(
+        ssm_state.len() == d_inner * d_state && a_log.len() == d_inner * d_state,
+        "mamba_scan_step_f32 state/a_log length mismatch"
+    );
+    ensure!(
+        b.len() == d_state && c.len() == d_state,
+        "mamba_scan_step_f32 b/c length mismatch"
+    );
+    let d_ptr = match d_skip {
+        Some(d) => {
+            ensure!(d.len() == d_inner, "mamba_scan_step_f32 d_skip length mismatch");
+            d.as_ptr()
+        }
+        None => std::ptr::null(),
+    };
+    unsafe {
+        bssm_mamba_scan_step_f32(
+            y.as_mut_ptr(),
+            ssm_state.as_mut_ptr(),
+            x.as_ptr(),
+            dt_raw.as_ptr(),
+            a_log.as_ptr(),
+            b.as_ptr(),
+            c.as_ptr(),
+            d_ptr,
+            d_inner,
+            d_state,
+        );
+    }
+    Ok(())
+}
+
+pub fn reversible_couple_f32(
+    y1: &mut [f32],
+    y2: &mut [f32],
+    x1: &[f32],
+    x2: &[f32],
+    f_x2: &[f32],
+    g_y1: &[f32],
+) -> Result<()> {
+    let n = x1.len();
+    ensure!(
+        y1.len() == n && y2.len() == n && x2.len() == n && f_x2.len() == n && g_y1.len() == n,
+        "reversible_couple_f32 length mismatch"
+    );
+    unsafe {
+        bssm_reversible_couple_f32(
+            y1.as_mut_ptr(),
+            y2.as_mut_ptr(),
+            x1.as_ptr(),
+            x2.as_ptr(),
+            f_x2.as_ptr(),
+            g_y1.as_ptr(),
+            n,
+        );
+    }
+    Ok(())
+}
+
+pub fn reversible_uncouple_f32(
+    x1: &mut [f32],
+    x2: &mut [f32],
+    y1: &[f32],
+    y2: &[f32],
+    f_x2: &[f32],
+    g_y1: &[f32],
+) -> Result<()> {
+    let n = y1.len();
+    ensure!(
+        x1.len() == n && x2.len() == n && y2.len() == n && f_x2.len() == n && g_y1.len() == n,
+        "reversible_uncouple_f32 length mismatch"
+    );
+    unsafe {
+        bssm_reversible_uncouple_f32(
+            x1.as_mut_ptr(),
+            x2.as_mut_ptr(),
+            y1.as_ptr(),
+            y2.as_ptr(),
+            f_x2.as_ptr(),
+            g_y1.as_ptr(),
+            n,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(a: &[f32], b: &[f32], tol: f32) {
+        assert_eq!(a.len(), b.len());
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(
+                (x - y).abs() <= tol,
+                "mismatch at index {i}: got {x}, expected {y} (tol={tol})"
+            );
+        }
+    }
+
+    #[test]
+    fn c11_rmsnorm_matches_reference() {
+        let x = [1.0f32, -2.0, 3.0, -4.0];
+        let w = [1.0f32, 0.5, 2.0, 1.5];
+        let mut out = [0.0f32; 4];
+        rmsnorm_f32(&mut out, &x, &w, 1e-5).unwrap();
+
+        let rms = ((1.0 + 4.0 + 9.0 + 16.0) / 4.0f32 + 1e-5).sqrt();
+        let expected: Vec<f32> = x.iter().zip(w.iter()).map(|(a, b)| a / rms * b).collect();
+        assert_close(&out, &expected, 1e-6);
+    }
+
+    #[test]
+    fn c11_conv1d_causal_step_tracks_window_exact() {
+        // 1 channel, d_conv = 4, weights = [1, 2, 3, 4], bias = 0.5
+        let w = [1.0f32, 2.0, 3.0, 4.0];
+        let bias = [0.5f32];
+        let mut state = [0.0f32; 3];
+        let mut out = [0.0f32; 1];
+
+        // Sequence: [1.0, 2.0, 3.0, 4.0]
+        // t=0: [0,0,0,1] . [1,2,3,4] + 0.5 = 4.5
+        conv1d_step_f32(&mut out, &mut state, &[1.0], &w, Some(&bias), 1, 4).unwrap();
+        assert_close(&out, &[4.5], 1e-6);
+
+        // t=1: [0,0,1,2] . [1,2,3,4] + 0.5 = 3 + 8 + 0.5 = 11.5
+        conv1d_step_f32(&mut out, &mut state, &[2.0], &w, Some(&bias), 1, 4).unwrap();
+        assert_close(&out, &[11.5], 1e-6);
+
+        // t=2: [0,1,2,3] . [1,2,3,4] + 0.5 = 2 + 6 + 12 + 0.5 = 20.5
+        conv1d_step_f32(&mut out, &mut state, &[3.0], &w, Some(&bias), 1, 4).unwrap();
+        assert_close(&out, &[20.5], 1e-6);
+
+        // t=3: [1,2,3,4] . [1,2,3,4] + 0.5 = 1 + 4 + 9 + 16 + 0.5 = 30.5
+        conv1d_step_f32(&mut out, &mut state, &[4.0], &w, Some(&bias), 1, 4).unwrap();
+        assert_close(&out, &[30.5], 1e-6);
+    }
+
+    #[test]
+    fn c11_mamba_scan_step_matches_analytic_recurrence() {
+        let d_inner = 2;
+        let d_state = 2;
+        let mut state = vec![0.0f32; d_inner * d_state];
+        let mut y = vec![0.0f32; d_inner];
+        let x = [1.0f32, -0.5];
+        let dt_raw = [0.0f32, 0.5];
+        let a_log = [0.0f32, -0.5, 0.2, -1.0];
+        let b = [0.4f32, -0.3];
+        let c = [0.7f32, 0.2];
+        let d_skip = [1.0f32, 0.5];
+
+        mamba_scan_step_f32(
+            &mut y,
+            &mut state,
+            &x,
+            &dt_raw,
+            &a_log,
+            &b,
+            &c,
+            Some(&d_skip),
+            d_inner,
+            d_state,
+        )
+        .unwrap();
+
+        let mut ref_state = vec![0.0f32; d_inner * d_state];
+        let mut ref_y = vec![0.0f32; d_inner];
+        for i in 0..d_inner {
+            let dt = (1.0 + dt_raw[i].exp()).ln();
+            let mut acc = d_skip[i] * x[i];
+            for s in 0..d_state {
+                let da = (dt * (-a_log[i * d_state + s].exp())).exp();
+                let h = da * ref_state[i * d_state + s] + dt * b[s] * x[i];
+                ref_state[i * d_state + s] = h;
+                acc += h * c[s];
+            }
+            ref_y[i] = acc;
+        }
+        assert_close(&y, &ref_y, 1e-6);
+        assert_close(&state, &ref_state, 1e-6);
+    }
+
+    #[test]
+    fn c11_reversible_coupling_is_exact_bijection() {
+        let x1 = [1.25f32, -3.5, 0.75, 4.125];
+        let x2 = [-0.5f32, 2.0, -1.75, 0.25];
+        let f_x2 = [0.1f32, -0.2, 0.3, -0.4];
+        let g_y1 = [-0.5f32, 0.6, -0.7, 0.8];
+
+        let mut y1 = [0.0f32; 4];
+        let mut y2 = [0.0f32; 4];
+        reversible_couple_f32(&mut y1, &mut y2, &x1, &x2, &f_x2, &g_y1).unwrap();
+
+        let mut rec_x1 = [0.0f32; 4];
+        let mut rec_x2 = [0.0f32; 4];
+        reversible_uncouple_f32(&mut rec_x1, &mut rec_x2, &y1, &y2, &f_x2, &g_y1).unwrap();
+
+        assert_close(&rec_x1, &x1, 1e-6);
+        assert_close(&rec_x2, &x2, 1e-6);
+    }
+}

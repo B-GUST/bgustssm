@@ -1,0 +1,10 @@
+/target/
+*.bssm
+*.gguf
+*.safetensors
+.env
+.env.*
+.GCC/
+.aiyoucli/
+.metrics/
+*.log
