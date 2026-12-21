@@ -341,6 +341,26 @@ impl BssmFile {
         Some(&self.mmap[start..end])
     }
 
+    /// Zero-copy `&[f32]` view into an `F32` tensor on little-endian targets.
+    /// Because every `.bssm` tensor is 4096-byte page-aligned, `align_to`
+    /// succeeds without copying.
+    #[cfg(target_endian = "little")]
+    pub fn tensor_f32_slice(&self, name: &str) -> Option<&[f32]> {
+        let info = self.tensor_info(name)?;
+        if info.dtype != DType::F32 {
+            return None;
+        }
+        let bytes = self.tensor_bytes(name)?;
+        // SAFETY: bytes are read-only mmap memory; align_to verifies 4-byte
+        // alignment and exact multiple-of-4 length via prefix/suffix checks.
+        let (prefix, floats, suffix) = unsafe { bytes.align_to::<f32>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            Some(floats)
+        } else {
+            None
+        }
+    }
+
     /// Copy `F32` tensor payload into a `Vec<f32>` (safe endian-independent decode).
     pub fn tensor_f32(&self, name: &str) -> Option<Vec<f32>> {
         let info = self.tensor_info(name)?;

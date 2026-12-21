@@ -1,13 +1,19 @@
-//! `bgustssm` — Minimalist C11/CUDA + Rust inference engine for Mamba-2,
+//! `bgustssm` — Minimalist 100% Rust + C11/CUDA inference engine for Mamba-2,
 //! Hybrid SSM, and Reversible models with constant O(1) state memory.
 
 pub mod arena;
+pub mod convert;
 pub mod format;
 pub mod kernels;
+pub mod model;
+pub mod sampler;
 
 pub use arena::SsmStateArena;
+pub use convert::convert_hf_dir_to_bssm;
 pub use format::{
     write_bssm_file, BssmFile, DType, FormatError, ModelArch, ModelConfig, TensorInfo, TensorInput,
     BSSM_MAGIC, BSSM_VERSION_V1, FLAG_HAS_HYBRID_ATTN, FLAG_REVERSIBLE_COUPLING,
     FLAG_TIED_EMBEDDINGS, PAGE_ALIGNMENT,
 };
+pub use model::MambaModel;
+pub use sampler::{Sampler, SamplingParams};
