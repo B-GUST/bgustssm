@@ -1,0 +1,110 @@
+#ifndef BGUSTSSM_CUDA_MAMBA_STEP_H
+#define BGUSTSSM_CUDA_MAMBA_STEP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Matches bgustssm::format::DType discriminants */
+#define BSSM_DTYPE_F32  0
+#define BSSM_DTYPE_Q8_0 3
+#define BSSM_DTYPE_Q4_0 4
+
+typedef struct BssmCudaContext BssmCudaContext;
+
+typedef struct BssmCudaConfig {
+    uint32_t n_layers;
+    uint32_t d_model;
+    uint32_t d_inner;
+    uint32_t d_state;
+    uint32_t d_conv;
+    uint32_t dt_rank;
+    uint32_t vocab_size;
+    uint32_t use_reversible;
+    uint32_t tied_embeddings;
+    float rms_norm_eps;
+} BssmCudaConfig;
+
+typedef struct BssmCudaLayerWeightsHost {
+    const float* norm_w;
+
+    const void* in_proj_w;
+    size_t in_proj_bytes;
+    uint32_t in_proj_dtype;
+
+    const float* conv1d_w;
+    const float* conv1d_b; /* nullable */
+
+    const void* x_proj_w;
+    size_t x_proj_bytes;
+    uint32_t x_proj_dtype;
+
+    const void* dt_proj_w;
+    size_t dt_proj_bytes;
+    uint32_t dt_proj_dtype;
+    const float* dt_proj_b; /* nullable */
+
+    const float* a_log;
+    const float* d_skip; /* nullable */
+
+    const void* out_proj_w;
+    size_t out_proj_bytes;
+    uint32_t out_proj_dtype;
+} BssmCudaLayerWeightsHost;
+
+/* Query active CUDA device info. Returns 0 on success. */
+int bssm_cuda_device_info(
+    char* name_buf,
+    size_t name_buf_len,
+    size_t* free_bytes,
+    size_t* total_bytes,
+    int* cc_major,
+    int* cc_minor
+);
+
+/* Allocate persistent GPU context, upload weights once, zero O(1) VRAM arena. */
+BssmCudaContext* bssm_cuda_ctx_create(
+    const BssmCudaConfig* cfg,
+    const void* emb_w,
+    size_t emb_bytes,
+    uint32_t emb_dtype,
+    const float* norm_f_w,
+    const void* lm_head_w,       /* NULL if tied_embeddings != 0 */
+    size_t lm_head_bytes,
+    uint32_t lm_head_dtype,
+    const BssmCudaLayerWeightsHost* layers,
+    size_t* out_vram_weights_bytes,
+    size_t* out_vram_arena_bytes
+);
+
+void bssm_cuda_ctx_destroy(BssmCudaContext* ctx);
+
+/* Zero O(1) conv_state + ssm_state in VRAM without reallocating. Returns 0 on success. */
+int bssm_cuda_ctx_reset(BssmCudaContext* ctx);
+
+/* Run full multi-layer Mamba/Reversible-Mamba step on GPU stream and copy logits to host. */
+int bssm_cuda_forward_token(
+    BssmCudaContext* ctx,
+    uint32_t token_id,
+    float* out_logits_host
+);
+
+/* --- Phase 4 Pager CUDA Memory Primitives --- */
+void* bssm_cuda_alloc_pinned(size_t bytes);
+void  bssm_cuda_free_pinned(void* ptr);
+void* bssm_cuda_alloc_device(size_t bytes);
+void  bssm_cuda_free_device(void* ptr);
+void* bssm_cuda_stream_create(void);
+void  bssm_cuda_stream_destroy(void* stream);
+int   bssm_cuda_memcpy_h2d_async(void* dst_dev, const void* src_host, size_t bytes, void* stream);
+int   bssm_cuda_memcpy_d2h_async(void* dst_host, const void* src_dev, size_t bytes, void* stream);
+int   bssm_cuda_stream_sync(void* stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BGUSTSSM_CUDA_MAMBA_STEP_H */

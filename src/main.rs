@@ -28,6 +28,12 @@ impl From<ArchArg> for ModelArch {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum DeviceArg {
+    Cpu,
+    Cuda,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum QuantArg {
     Q8_0,
     Q4_0,
@@ -95,6 +101,9 @@ enum Command {
         /// Number of sequential autoregressive steps to run.
         #[arg(long, default_value_t = 256)]
         steps: usize,
+        /// Execution backend (`cpu` SIMD or `cuda` GPU Mega-Kernel).
+        #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
+        device: DeviceArg,
     },
     /// Run autoregressive token generation with constant O(1) SSM state memory.
     Generate {
@@ -119,6 +128,9 @@ enum Command {
         /// PRNG seed for reproducible sampling.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Execution backend (`cpu` SIMD or `cuda` GPU Mega-Kernel).
+        #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
+        device: DeviceArg,
     },
 }
 
@@ -171,35 +183,81 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Command::Bench { model, steps } => {
+        Command::Bench {
+            model,
+            steps,
+            device,
+        } => {
             let file = BssmFile::open(&model, false)?;
-            let mut engine = MambaModel::from_bssm(file)?;
             let mut sampler = Sampler::new(42, SamplingParams::default());
-            let arena_before = engine.arena().memory_bytes();
+            let mut tok = 1u32 % file.config.vocab_size;
 
-            let t0 = Instant::now();
-            let mut tok = 1u32 % engine.config().vocab_size;
-            for _ in 0..steps {
-                let logits = engine.forward_token(tok)?;
-                tok = sampler.sample(logits)?;
+            match device {
+                DeviceArg::Cpu => {
+                    let mut engine = MambaModel::from_bssm(file)?;
+                    let arena_before = engine.arena().memory_bytes();
+                    let t0 = Instant::now();
+                    for _ in 0..steps {
+                        let logits = engine.forward_token(tok)?;
+                        tok = sampler.sample(logits)?;
+                    }
+                    let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+                    let arena_after = engine.arena().memory_bytes();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "backend": format!("cpu/{}", simd_backend_name()),
+                            "arch": engine.config().arch,
+                            "quant": engine.config().quant,
+                            "steps": steps,
+                            "elapsed_secs": elapsed,
+                            "tokens_per_sec": steps as f64 / elapsed,
+                            "o1_state_arena_bytes_before": arena_before,
+                            "o1_state_arena_bytes_after": arena_after,
+                            "state_memory_constant": arena_before == arena_after,
+                        }))?
+                    );
+                }
+                DeviceArg::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        let info = bgustssm::cuda_device_info()?;
+                        let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
+                        let arena_before = engine.vram_arena_bytes();
+                        // Warm up CUDA stream
+                        let _ = engine.forward_token(tok)?;
+                        engine.reset()?;
+                        let t0 = Instant::now();
+                        for _ in 0..steps {
+                            let logits = engine.forward_token(tok)?;
+                            tok = sampler.sample(logits)?;
+                        }
+                        let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+                        let arena_after = engine.vram_arena_bytes();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "backend": format!("cuda/{} (sm_{}{})", info.name, info.compute_capability.0, info.compute_capability.1),
+                                "arch": engine.config().arch,
+                                "quant": engine.config().quant,
+                                "steps": steps,
+                                "elapsed_secs": elapsed,
+                                "tokens_per_sec": steps as f64 / elapsed,
+                                "vram_weights_bytes": engine.vram_weights_bytes(),
+                                "o1_state_arena_bytes_before": arena_before,
+                                "o1_state_arena_bytes_after": arena_after,
+                                "state_memory_constant": arena_before == arena_after,
+                            }))?
+                        );
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        return Err(anyhow!(
+                            "bgustssm was built without CUDA support; rebuild with `--features cuda`"
+                        ));
+                    }
+                }
             }
-            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
-            let arena_after = engine.arena().memory_bytes();
-
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "simd_backend": simd_backend_name(),
-                    "arch": engine.config().arch,
-                    "quant": engine.config().quant,
-                    "steps": steps,
-                    "elapsed_secs": elapsed,
-                    "tokens_per_sec": steps as f64 / elapsed,
-                    "o1_state_arena_bytes_before": arena_before,
-                    "o1_state_arena_bytes_after": arena_after,
-                    "state_memory_constant": arena_before == arena_after,
-                }))?
-            );
         }
         Command::Generate {
             model,
@@ -209,6 +267,7 @@ fn main() -> Result<()> {
             temperature,
             top_p,
             seed,
+            device,
         } => {
             let tok = Tokenizer::from_file(&tokenizer)
                 .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tokenizer.display()))?;
@@ -221,22 +280,39 @@ fn main() -> Result<()> {
             }
 
             let file = BssmFile::open(&model, false)?;
-            let mut engine = MambaModel::from_bssm(file)?;
             let mut sampler = Sampler::new(seed, SamplingParams { temperature, top_p });
-
             let t0 = Instant::now();
-            let mut next_tok = 0u32;
-            for &id in prompt_ids {
-                let logits = engine.forward_token(id)?;
-                next_tok = sampler.sample(logits)?;
-            }
-
-            let mut generated = Vec::with_capacity(max_tokens);
-            for _ in 0..max_tokens {
-                generated.push(next_tok);
-                let logits = engine.forward_token(next_tok)?;
-                next_tok = sampler.sample(logits)?;
-            }
+            let (backend_label, arena_bytes, generated) = match device {
+                DeviceArg::Cpu => {
+                    let mut engine = MambaModel::from_bssm(file)?;
+                    let gen = run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
+                    (
+                        format!("cpu/{}", simd_backend_name()),
+                        engine.arena().memory_bytes(),
+                        gen,
+                    )
+                }
+                DeviceArg::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        let info = bgustssm::cuda_device_info()?;
+                        let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
+                        let gen =
+                            run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
+                        (
+                            format!("cuda/{}", info.name),
+                            engine.vram_arena_bytes(),
+                            gen,
+                        )
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        return Err(anyhow!(
+                            "bgustssm was built without CUDA support; rebuild with `--features cuda`"
+                        ));
+                    }
+                }
+            };
             let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
 
             let decoded = tok
@@ -244,14 +320,50 @@ fn main() -> Result<()> {
                 .map_err(|e| anyhow!("tokenizer decode error: {e}"))?;
             println!("{prompt}{decoded}");
             eprintln!(
-                "[bgustssm/{}] prefill={} tok, gen={} tok, {:.2} tok/s, O(1) arena={} B",
-                simd_backend_name(),
+                "[bgustssm/{backend_label}] prefill={} tok, gen={} tok, {:.2} tok/s, O(1) arena={} B",
                 prompt_ids.len(),
                 generated.len(),
                 (prompt_ids.len() + generated.len()) as f64 / elapsed,
-                engine.arena().memory_bytes()
+                arena_bytes
             );
         }
     }
     Ok(())
+}
+
+trait TokenStepper {
+    fn step_token(&mut self, token_id: u32) -> Result<&[f32]>;
+}
+
+impl TokenStepper for MambaModel {
+    fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
+        self.forward_token(token_id)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl TokenStepper for bgustssm::CudaMambaModel {
+    fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
+        self.forward_token(token_id)
+    }
+}
+
+fn run_generation<E: TokenStepper>(
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    sampler: &mut Sampler,
+    engine: &mut E,
+) -> Result<Vec<u32>> {
+    let mut next_tok = 0u32;
+    for &id in prompt_ids {
+        let logits = engine.step_token(id)?;
+        next_tok = sampler.sample(logits)?;
+    }
+    let mut generated = Vec::with_capacity(max_tokens);
+    for _ in 0..max_tokens {
+        generated.push(next_tok);
+        let logits = engine.step_token(next_tok)?;
+        next_tok = sampler.sample(logits)?;
+    }
+    Ok(generated)
 }

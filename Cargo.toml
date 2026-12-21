@@ -5,6 +5,10 @@ edition = "2021"
 description = "Minimalist C11/CUDA + Rust inference engine for Mamba-2, Hybrid SSM, and Reversible models with O(1) state memory"
 license = "MIT"
 
+[features]
+default = []
+cuda = []
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
