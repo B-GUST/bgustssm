@@ -18,6 +18,15 @@ use anyhow::{anyhow, bail, ensure, Result};
 const RMS_NORM_EPS: f32 = 1e-5;
 
 #[derive(Debug, Clone)]
+struct LayerMlpNames {
+    post_norm_w: String,
+    gate_proj_w: String,
+    up_proj_w: String,
+    down_proj_w: String,
+    d_ff: usize,
+}
+
+#[derive(Debug, Clone)]
 struct LayerTensorNames {
     norm_w: String,
     in_proj_w: String,
@@ -29,6 +38,7 @@ struct LayerTensorNames {
     a_log: String,
     d_skip: Option<String>,
     out_proj_w: String,
+    mlp: Option<LayerMlpNames>,
 }
 
 #[derive(Debug)]
@@ -45,11 +55,21 @@ struct ScratchBuffers {
     layer_out: Vec<f32>,
     rev_y1: Vec<f32>,
     rev_y2: Vec<f32>,
+    mlp_gate: Vec<f32>,
+    mlp_act: Vec<f32>,
+    mlp_up: Vec<f32>,
     logits: Vec<f32>,
 }
 
 impl ScratchBuffers {
-    fn new(d_model: usize, d_inner: usize, d_state: usize, dt_rank: usize, vocab_size: usize) -> Self {
+    fn new(
+        d_model: usize,
+        d_inner: usize,
+        d_state: usize,
+        dt_rank: usize,
+        max_d_ff: usize,
+        vocab_size: usize,
+    ) -> Self {
         let half = d_model / 2;
         Self {
             hidden: vec![0.0; d_model],
@@ -64,6 +84,9 @@ impl ScratchBuffers {
             layer_out: vec![0.0; d_model],
             rev_y1: vec![0.0; half],
             rev_y2: vec![0.0; half],
+            mlp_gate: vec![0.0; max_d_ff],
+            mlp_act: vec![0.0; max_d_ff],
+            mlp_up: vec![0.0; max_d_ff],
             logits: vec![0.0; vocab_size],
         }
     }
@@ -139,14 +162,17 @@ impl MambaModel {
         ensure!(dt_rank >= 1, "dt_rank must be >= 1");
 
         let mut layers = Vec::with_capacity(n_layers);
+        let mut max_d_ff = 0usize;
         for i in 0..n_layers {
-            layers.push(validate_layer_tensors(
-                &file, i, d_model, d_inner, d_state, d_conv, dt_rank,
-            )?);
+            let l = validate_layer_tensors(&file, i, d_model, d_inner, d_state, d_conv, dt_rank)?;
+            if let Some(mlp) = &l.mlp {
+                max_d_ff = max_d_ff.max(mlp.d_ff);
+            }
+            layers.push(l);
         }
 
         let arena = SsmStateArena::from_config(&file.config)?;
-        let scratch = ScratchBuffers::new(d_model, d_inner, d_state, dt_rank, vocab_size);
+        let scratch = ScratchBuffers::new(d_model, d_inner, d_state, dt_rank, max_d_ff, vocab_size);
 
         Ok(Self {
             file,
@@ -352,6 +378,52 @@ impl MambaModel {
             }
         }
 
+        // Optional MOHAWK preserved SwiGLU MLP block (stateless, O(1) memory, zero KV-cache)
+        if let Some(mlp) = &names.mlp {
+            let d_ff = mlp.d_ff;
+            let post_norm_w = tensor_slice(&self.file, &mlp.post_norm_w)?;
+            rmsnorm_f32(&mut self.scratch.normed, &self.scratch.hidden, post_norm_w, RMS_NORM_EPS)?;
+            matvec_tensor(
+                &self.file,
+                &mlp.gate_proj_w,
+                &mut self.scratch.mlp_gate[..d_ff],
+                &self.scratch.normed,
+                d_ff,
+                d_model,
+            )?;
+            matvec_tensor(
+                &self.file,
+                &mlp.up_proj_w,
+                &mut self.scratch.mlp_up[..d_ff],
+                &self.scratch.normed,
+                d_ff,
+                d_model,
+            )?;
+            silu_f32(&mut self.scratch.mlp_act[..d_ff], &self.scratch.mlp_gate[..d_ff])?;
+            for (a, &u) in self.scratch.mlp_act[..d_ff]
+                .iter_mut()
+                .zip(self.scratch.mlp_up[..d_ff].iter())
+            {
+                *a *= u;
+            }
+            matvec_tensor(
+                &self.file,
+                &mlp.down_proj_w,
+                &mut self.scratch.layer_out,
+                &self.scratch.mlp_act[..d_ff],
+                d_model,
+                d_ff,
+            )?;
+            for (h, &delta) in self
+                .scratch
+                .hidden
+                .iter_mut()
+                .zip(self.scratch.layer_out.iter())
+            {
+                *h += delta;
+            }
+        }
+
         Ok(())
     }
 }
@@ -490,6 +562,32 @@ fn validate_layer_tensors(
     let dt_proj_b = optional_f32_tensor_shape(file, format!("{p}.mixer.dt_proj.bias"), &[d_inner])?;
     let d_skip = optional_f32_tensor_shape(file, format!("{p}.mixer.D"), &[d_inner])?;
 
+    let gate_proj_w = format!("{p}.mlp.gate_proj.weight");
+    let mlp = if let Some(gate_info) = file.tensor_info(&gate_proj_w) {
+        ensure!(
+            gate_info.shape.len() == 2 && gate_info.shape[1] as usize == d_model,
+            "layer {i} mlp.gate_proj.weight must have shape [d_ff, {d_model}]"
+        );
+        let d_ff = gate_info.shape[0] as usize;
+        ensure!(d_ff >= 1, "layer {i} d_ff must be >= 1");
+        let post_norm_w = format!("{p}.mlp.post_norm.weight");
+        let up_proj_w = format!("{p}.mlp.up_proj.weight");
+        let down_proj_w = format!("{p}.mlp.down_proj.weight");
+        require_tensor_shape(file, &post_norm_w, &[d_model], false)?;
+        require_tensor_shape(file, &gate_proj_w, &[d_ff, d_model], true)?;
+        require_tensor_shape(file, &up_proj_w, &[d_ff, d_model], true)?;
+        require_tensor_shape(file, &down_proj_w, &[d_model, d_ff], true)?;
+        Some(LayerMlpNames {
+            post_norm_w,
+            gate_proj_w,
+            up_proj_w,
+            down_proj_w,
+            d_ff,
+        })
+    } else {
+        None
+    };
+
     Ok(LayerTensorNames {
         norm_w,
         in_proj_w,
@@ -501,6 +599,7 @@ fn validate_layer_tensors(
         a_log,
         d_skip,
         out_proj_w,
+        mlp,
     })
 }
 

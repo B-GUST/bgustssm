@@ -22,7 +22,7 @@ pub use cuda::{
 };
 pub use format::{
     write_bssm_file, BssmFile, BssmStreamWriter, DType, FormatError, ModelArch, ModelConfig,
-    TensorInfo, TensorInput, BSSM_MAGIC, BSSM_VERSION_V1, FLAG_HAS_HYBRID_ATTN,
+    TensorInfo, TensorInput, BSSM_MAGIC, BSSM_VERSION_V1, FLAG_HAS_HYBRID_ATTN, FLAG_HAS_MLP,
     FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS, PAGE_ALIGNMENT,
 };
 pub use kernels::simd_backend_name;

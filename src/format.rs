@@ -25,6 +25,7 @@ pub const PAGE_ALIGNMENT: usize = 4096;
 pub const FLAG_REVERSIBLE_COUPLING: u32 = 1 << 0;
 pub const FLAG_TIED_EMBEDDINGS: u32 = 1 << 1;
 pub const FLAG_HAS_HYBRID_ATTN: u32 = 1 << 2;
+pub const FLAG_HAS_MLP: u32 = 1 << 3;
 
 #[derive(Debug, Error)]
 pub enum FormatError {
