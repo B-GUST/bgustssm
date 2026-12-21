@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+/* Quantization block constants matching .bssm v1 specification */
+#define BSSM_QK 32
+#define BSSM_Q8_0_BLOCK_BYTES 34
+#define BSSM_Q4_0_BLOCK_BYTES 18
+
 /* RMSNorm: out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i] */
 void bssm_rmsnorm_f32(
     float* out,
@@ -17,7 +22,7 @@ void bssm_rmsnorm_f32(
     float eps
 );
 
-/* Dense matrix-vector multiply: out[r] = dot(weight[r, :], x[:]) */
+/* Dense F32 matrix-vector multiply (SIMD AVX-512/AVX2 accelerated): out[r] = dot(weight[r, :], x[:]) */
 void bssm_matvec_f32(
     float* out,
     const float* weight,
@@ -26,17 +31,44 @@ void bssm_matvec_f32(
     size_t cols
 );
 
+/*
+ * On-the-fly Q8_0 quantized matrix-vector multiply (SIMD AVX-512/AVX2 accelerated).
+ * cols must be a multiple of 32.
+ * Each block of 32 weights is 34 bytes: [f16 scale (2B), i8 qs[32] (32B)].
+ */
+void bssm_matvec_q8_0_f32(
+    float* out,
+    const uint8_t* weight_q8,
+    const float* x,
+    size_t rows,
+    size_t cols
+);
+
+/*
+ * On-the-fly Q4_0 quantized matrix-vector multiply (SIMD AVX-512/AVX2 accelerated).
+ * cols must be a multiple of 32.
+ * Each block of 32 weights is 18 bytes: [f16 scale (2B), u8 packed_nibbles[16] (16B)]
+ * with split-half layout (low nibble = w[0..16] + 8, high nibble = w[16..32] + 8).
+ */
+void bssm_matvec_q4_0_f32(
+    float* out,
+    const uint8_t* weight_q4,
+    const float* x,
+    size_t rows,
+    size_t cols
+);
+
+/* Dequantize a single Q8_0 row of `cols` elements (multiple of 32) into `out`. */
+void bssm_dequant_row_q8_0(float* out, const uint8_t* row_q8, size_t cols);
+
+/* Dequantize a single Q4_0 row of `cols` elements (multiple of 32) into `out`. */
+void bssm_dequant_row_q4_0(float* out, const uint8_t* row_q4, size_t cols);
+
 /* Element-wise SiLU: out[i] = x[i] / (1 + exp(-x[i])) */
 void bssm_silu_f32(float* out, const float* x, size_t n);
 
 /*
  * Causal depthwise 1D convolution step (O(1) state memory).
- *
- * conv_state layout: [d_inner, d_conv - 1] (stores the previous d_conv - 1 inputs).
- * weight layout:     [d_inner, d_conv]     (oldest tap at 0, newest tap at d_conv - 1).
- * bias layout:       [d_inner] (nullable; pass NULL for zero bias).
- *
- * Updates conv_state in place by shifting left and appending x.
  */
 void bssm_conv1d_step_f32(
     float* out,
@@ -50,15 +82,6 @@ void bssm_conv1d_step_f32(
 
 /*
  * Mamba S6 selective scan recurrence step (O(1) state memory).
- *
- * ssm_state layout: [d_inner, d_state] (updated in place)
- * x layout:         [d_inner]
- * dt_raw layout:    [d_inner] (softplus applied internally)
- * a_log layout:     [d_inner, d_state] (A = -exp(a_log))
- * b layout:         [d_state]
- * c layout:         [d_state]
- * d_skip layout:    [d_inner] (nullable; pass NULL for zero skip)
- * y layout:         [d_inner]
  */
 void bssm_mamba_scan_step_f32(
     float* y,
@@ -73,11 +96,7 @@ void bssm_mamba_scan_step_f32(
     size_t d_state
 );
 
-/*
- * Reversible (isomorphic / RevNet) additive coupling forward:
- *   y1[i] = x1[i] + f_x2[i]
- *   y2[i] = x2[i] + g_y1[i]
- */
+/* Reversible (isomorphic / RevNet) additive coupling forward */
 void bssm_reversible_couple_f32(
     float* y1,
     float* y2,
@@ -88,11 +107,7 @@ void bssm_reversible_couple_f32(
     size_t half_dim
 );
 
-/*
- * Reversible (isomorphic / RevNet) exact inverse:
- *   x2[i] = y2[i] - g_y1[i]
- *   x1[i] = y1[i] - f_x2[i]
- */
+/* Reversible (isomorphic / RevNet) exact inverse */
 void bssm_reversible_uncouple_f32(
     float* x1,
     float* x2,
@@ -102,6 +117,9 @@ void bssm_reversible_uncouple_f32(
     const float* g_y1,
     size_t half_dim
 );
+
+/* Returns active SIMD backend name ("avx512", "avx2", or "scalar"). */
+const char* bssm_simd_backend_name(void);
 
 #ifdef __cplusplus
 }

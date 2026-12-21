@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use bgustssm::{
-    convert_hf_dir_to_bssm, BssmFile, MambaModel, ModelArch, Sampler, SamplingParams, SsmStateArena,
+    convert_hf_dir_to_bssm, quantize_bssm_file, simd_backend_name, BssmFile, DType, MambaModel,
+    ModelArch, Sampler, SamplingParams, SsmStateArena,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -26,11 +27,26 @@ impl From<ArchArg> for ModelArch {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum QuantArg {
+    Q8_0,
+    Q4_0,
+}
+
+impl From<QuantArg> for DType {
+    fn from(value: QuantArg) -> Self {
+        match value {
+            QuantArg::Q8_0 => DType::Q8_0,
+            QuantArg::Q4_0 => DType::Q4_0,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "bgustssm",
     version,
-    about = "100% Rust + C11 Mamba-2 / Hybrid SSM / Reversible inference engine"
+    about = "100% Rust + C11/SIMD Mamba-2 / Hybrid SSM / Reversible inference engine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -58,6 +74,27 @@ enum Command {
         /// Target SSM architecture tag.
         #[arg(long, value_enum, default_value_t = ArchArg::Mamba2)]
         arch: ArchArg,
+    },
+    /// Quantize an F32 `.bssm` model to mixed-precision `Q8_0` or `Q4_0`.
+    Quantize {
+        /// Input F32 `.bssm` file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output quantized `.bssm` file.
+        #[arg(long)]
+        output: PathBuf,
+        /// Target quantization format.
+        #[arg(long, value_enum, default_value_t = QuantArg::Q4_0)]
+        quant: QuantArg,
+    },
+    /// Benchmark throughput (`tok/s`) and verify constant O(1) state arena across N steps.
+    Bench {
+        /// Path to the `.bssm` file.
+        #[arg(long)]
+        model: PathBuf,
+        /// Number of sequential autoregressive steps to run.
+        #[arg(long, default_value_t = 256)]
+        steps: usize,
     },
     /// Run autoregressive token generation with constant O(1) SSM state memory.
     Generate {
@@ -95,6 +132,7 @@ fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "path": model,
+                    "simd_backend": simd_backend_name(),
                     "config": file.config,
                     "data_offset": file.data_offset,
                     "tensor_count": file.tensors().len(),
@@ -116,6 +154,51 @@ fn main() -> Result<()> {
                 cfg.n_layers,
                 cfg.d_model,
                 cfg.d_state
+            );
+        }
+        Command::Quantize {
+            input,
+            output,
+            quant,
+        } => {
+            let t0 = Instant::now();
+            let report = quantize_bssm_file(&input, &output, quant.into())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "elapsed_secs": t0.elapsed().as_secs_f64(),
+                    "report": report,
+                }))?
+            );
+        }
+        Command::Bench { model, steps } => {
+            let file = BssmFile::open(&model, false)?;
+            let mut engine = MambaModel::from_bssm(file)?;
+            let mut sampler = Sampler::new(42, SamplingParams::default());
+            let arena_before = engine.arena().memory_bytes();
+
+            let t0 = Instant::now();
+            let mut tok = 1u32 % engine.config().vocab_size;
+            for _ in 0..steps {
+                let logits = engine.forward_token(tok)?;
+                tok = sampler.sample(logits)?;
+            }
+            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+            let arena_after = engine.arena().memory_bytes();
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "simd_backend": simd_backend_name(),
+                    "arch": engine.config().arch,
+                    "quant": engine.config().quant,
+                    "steps": steps,
+                    "elapsed_secs": elapsed,
+                    "tokens_per_sec": steps as f64 / elapsed,
+                    "o1_state_arena_bytes_before": arena_before,
+                    "o1_state_arena_bytes_after": arena_after,
+                    "state_memory_constant": arena_before == arena_after,
+                }))?
             );
         }
         Command::Generate {
@@ -161,7 +244,8 @@ fn main() -> Result<()> {
                 .map_err(|e| anyhow!("tokenizer decode error: {e}"))?;
             println!("{prompt}{decoded}");
             eprintln!(
-                "[bgustssm] prefill={} tok, gen={} tok, {:.2} tok/s, O(1) arena={} B",
+                "[bgustssm/{}] prefill={} tok, gen={} tok, {:.2} tok/s, O(1) arena={} B",
+                simd_backend_name(),
                 prompt_ids.len(),
                 generated.len(),
                 (prompt_ids.len() + generated.len()) as f64 / elapsed,

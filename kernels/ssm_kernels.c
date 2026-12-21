@@ -1,6 +1,45 @@
 #include "ssm_kernels.h"
 
 #include <math.h>
+#include <string.h>
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+static inline float f16_bits_to_f32_c(uint16_t bits) {
+    uint32_t sign = ((uint32_t)(bits >> 15)) << 31;
+    uint32_t exp = (uint32_t)((bits >> 10) & 0x1F);
+    uint32_t mant = (uint32_t)(bits & 0x03FF);
+    uint32_t out_bits;
+
+    if (exp == 0) {
+        if (mant == 0) {
+            out_bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FFu;
+            out_bits = sign | (((uint32_t)(e + 127)) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        out_bits = sign | (0xFFu << 23) | (mant << 13);
+    } else {
+        out_bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+
+    float result;
+    memcpy(&result, &out_bits, sizeof(result));
+    return result;
+}
+
+static inline uint16_t read_u16_le_c(const uint8_t* p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
 
 static inline float softplus_f32(float x) {
     if (x > 20.0f) {
@@ -10,6 +49,16 @@ static inline float softplus_f32(float x) {
         return expf(x);
     }
     return log1pf(expf(x));
+}
+
+const char* bssm_simd_backend_name(void) {
+#if defined(__AVX512F__)
+    return "avx512";
+#elif defined(__AVX2__)
+    return "avx2";
+#else
+    return "scalar";
+#endif
 }
 
 void bssm_rmsnorm_f32(
@@ -33,6 +82,37 @@ void bssm_rmsnorm_f32(
     }
 }
 
+static inline float dot_f32_simd(const float* a, const float* b, size_t n) {
+    size_t c = 0;
+    float acc = 0.0f;
+#if defined(__AVX512F__)
+    __m512 vsum = _mm512_setzero_ps();
+    for (; c + 16 <= n; c += 16) {
+        __m512 va = _mm512_loadu_ps(a + c);
+        __m512 vb = _mm512_loadu_ps(b + c);
+        vsum = _mm512_fmadd_ps(va, vb, vsum);
+    }
+    acc += _mm512_reduce_add_ps(vsum);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 vsum = _mm256_setzero_ps();
+    for (; c + 8 <= n; c += 8) {
+        __m256 va = _mm256_loadu_ps(a + c);
+        __m256 vb = _mm256_loadu_ps(b + c);
+        vsum = _mm256_fmadd_ps(va, vb, vsum);
+    }
+    __m128 low = _mm256_castps256_ps128(vsum);
+    __m128 high = _mm256_extractf128_ps(vsum, 1);
+    __m128 sum128 = _mm_add_ps(low, high);
+    sum128 = _mm_hadd_ps(sum128, sum128);
+    sum128 = _mm_hadd_ps(sum128, sum128);
+    acc += _mm_cvtss_f32(sum128);
+#endif
+    for (; c < n; ++c) {
+        acc += a[c] * b[c];
+    }
+    return acc;
+}
+
 void bssm_matvec_f32(
     float* out,
     const float* weight,
@@ -41,12 +121,140 @@ void bssm_matvec_f32(
     size_t cols
 ) {
     for (size_t r = 0; r < rows; ++r) {
-        const float* row = weight + r * cols;
+        out[r] = dot_f32_simd(weight + r * cols, x, cols);
+    }
+}
+
+static inline float dot_q8_0_block_f32(const uint8_t* blk, const float* x) {
+    float scale = f16_bits_to_f32_c(read_u16_le_c(blk));
+    const int8_t* qs = (const int8_t*)(blk + 2);
+
+#if defined(__AVX512F__)
+    __m128i q_lo = _mm_loadu_si128((const __m128i*)qs);
+    __m128i q_hi = _mm_loadu_si128((const __m128i*)(qs + 16));
+    __m512 f_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q_lo));
+    __m512 f_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q_hi));
+    __m512 prod = _mm512_fmadd_ps(
+        f_lo,
+        _mm512_loadu_ps(x),
+        _mm512_mul_ps(f_hi, _mm512_loadu_ps(x + 16))
+    );
+    return scale * _mm512_reduce_add_ps(prod);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    for (int g = 0; g < 4; ++g) {
+        __m128i q8 = _mm_loadl_epi64((const __m128i*)(qs + g * 8));
+        __m256 fq = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+        acc = _mm256_fmadd_ps(fq, _mm256_loadu_ps(x + g * 8), acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return scale * _mm_cvtss_f32(s);
+#else
+    float acc = 0.0f;
+    for (int i = 0; i < BSSM_QK; ++i) {
+        acc += (float)qs[i] * x[i];
+    }
+    return scale * acc;
+#endif
+}
+
+void bssm_matvec_q8_0_f32(
+    float* out,
+    const uint8_t* weight_q8,
+    const float* x,
+    size_t rows,
+    size_t cols
+) {
+    size_t nb = cols / BSSM_QK;
+    size_t row_bytes = nb * BSSM_Q8_0_BLOCK_BYTES;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t* row = weight_q8 + r * row_bytes;
         float acc = 0.0f;
-        for (size_t c = 0; c < cols; ++c) {
-            acc += row[c] * x[c];
+        for (size_t b = 0; b < nb; ++b) {
+            acc += dot_q8_0_block_f32(row + b * BSSM_Q8_0_BLOCK_BYTES, x + b * BSSM_QK);
         }
         out[r] = acc;
+    }
+}
+
+static inline float dot_q4_0_block_f32(const uint8_t* blk, const float* x) {
+    float scale = f16_bits_to_f32_c(read_u16_le_c(blk));
+    const uint8_t* qs = blk + 2;
+
+#if defined(__AVX512F__)
+    __m128i packed = _mm_loadu_si128((const __m128i*)qs);
+    __m128i mask = _mm_set1_epi8(0x0F);
+    __m128i bias = _mm_set1_epi8(8);
+    __m128i lo_i8 = _mm_sub_epi8(_mm_and_si128(packed, mask), bias);
+    __m128i hi_i8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask), bias);
+    __m512 f_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
+    __m512 f_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
+    __m512 prod = _mm512_fmadd_ps(
+        f_lo,
+        _mm512_loadu_ps(x),
+        _mm512_mul_ps(f_hi, _mm512_loadu_ps(x + 16))
+    );
+    return scale * _mm512_reduce_add_ps(prod);
+#else
+    float acc = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        uint8_t byte = qs[i];
+        int lo = (int)(byte & 0x0Fu) - 8;
+        int hi = (int)(byte >> 4) - 8;
+        acc += (float)lo * x[i] + (float)hi * x[i + 16];
+    }
+    return scale * acc;
+#endif
+}
+
+void bssm_matvec_q4_0_f32(
+    float* out,
+    const uint8_t* weight_q4,
+    const float* x,
+    size_t rows,
+    size_t cols
+) {
+    size_t nb = cols / BSSM_QK;
+    size_t row_bytes = nb * BSSM_Q4_0_BLOCK_BYTES;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t* row = weight_q4 + r * row_bytes;
+        float acc = 0.0f;
+        for (size_t b = 0; b < nb; ++b) {
+            acc += dot_q4_0_block_f32(row + b * BSSM_Q4_0_BLOCK_BYTES, x + b * BSSM_QK);
+        }
+        out[r] = acc;
+    }
+}
+
+void bssm_dequant_row_q8_0(float* out, const uint8_t* row_q8, size_t cols) {
+    size_t nb = cols / BSSM_QK;
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = row_q8 + b * BSSM_Q8_0_BLOCK_BYTES;
+        float scale = f16_bits_to_f32_c(read_u16_le_c(blk));
+        const int8_t* qs = (const int8_t*)(blk + 2);
+        float* dst = out + b * BSSM_QK;
+        for (int i = 0; i < BSSM_QK; ++i) {
+            dst[i] = scale * (float)qs[i];
+        }
+    }
+}
+
+void bssm_dequant_row_q4_0(float* out, const uint8_t* row_q4, size_t cols) {
+    size_t nb = cols / BSSM_QK;
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = row_q4 + b * BSSM_Q4_0_BLOCK_BYTES;
+        float scale = f16_bits_to_f32_c(read_u16_le_c(blk));
+        const uint8_t* qs = blk + 2;
+        float* dst = out + b * BSSM_QK;
+        for (int i = 0; i < 16; ++i) {
+            uint8_t byte = qs[i];
+            dst[i] = scale * (float)((int)(byte & 0x0Fu) - 8);
+            dst[i + 16] = scale * (float)((int)(byte >> 4) - 8);
+        }
     }
 }
 

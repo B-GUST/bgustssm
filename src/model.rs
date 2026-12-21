@@ -9,9 +9,11 @@
 use crate::arena::SsmStateArena;
 use crate::format::{BssmFile, DType, ModelArch, FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS};
 use crate::kernels::{
-    conv1d_step_f32, mamba_scan_step_f32, matvec_f32, reversible_couple_f32, rmsnorm_f32, silu_f32,
+    conv1d_step_f32, dequant_row_f32, mamba_scan_step_f32, matvec_f32, matvec_quant_f32,
+    reversible_couple_f32, rmsnorm_f32, silu_f32,
 };
-use anyhow::{anyhow, ensure, Result};
+use crate::quant::{Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK};
+use anyhow::{anyhow, bail, ensure, Result};
 
 const RMS_NORM_EPS: f32 = 1e-5;
 
@@ -88,8 +90,8 @@ impl MambaModel {
     /// `SsmStateArena` and preallocated scratch buffers.
     pub fn from_bssm(file: BssmFile) -> Result<Self> {
         ensure!(
-            file.config.quant == DType::F32,
-            "Phase 1 runtime currently expects F32 .bssm weights (got {:?})",
+            matches!(file.config.quant, DType::F32 | DType::Q8_0 | DType::Q4_0),
+            "unsupported .bssm quant {:?} (supported: F32, Q8_0, Q4_0)",
             file.config.quant
         );
         let d_model = file.config.d_model as usize;
@@ -111,11 +113,11 @@ impl MambaModel {
             );
         }
 
-        require_tensor_shape(&file, "backbone.embeddings.weight", &[vocab_size, d_model])?;
-        require_tensor_shape(&file, "backbone.norm_f.weight", &[d_model])?;
+        require_tensor_shape(&file, "backbone.embeddings.weight", &[vocab_size, d_model], true)?;
+        require_tensor_shape(&file, "backbone.norm_f.weight", &[d_model], false)?;
 
         let lm_head_name = if file.tensor_info("lm_head.weight").is_some() {
-            require_tensor_shape(&file, "lm_head.weight", &[vocab_size, d_model])?;
+            require_tensor_shape(&file, "lm_head.weight", &[vocab_size, d_model], true)?;
             "lm_head.weight".to_string()
         } else if (file.config.flags & FLAG_TIED_EMBEDDINGS) != 0 {
             "backbone.embeddings.weight".to_string()
@@ -185,11 +187,13 @@ impl MambaModel {
             self.vocab_size
         );
 
-        let emb = tensor_slice(&self.file, "backbone.embeddings.weight")?;
-        let start = tok * self.d_model;
-        self.scratch
-            .hidden
-            .copy_from_slice(&emb[start..start + self.d_model]);
+        load_embedding_row(
+            &self.file,
+            "backbone.embeddings.weight",
+            tok,
+            self.d_model,
+            &mut self.scratch.hidden,
+        )?;
 
         for layer_idx in 0..self.layers.len() {
             self.step_layer(layer_idx)?;
@@ -203,10 +207,10 @@ impl MambaModel {
             RMS_NORM_EPS,
         )?;
 
-        let lm_head = tensor_slice(&self.file, &self.lm_head_name)?;
-        matvec_f32(
+        matvec_tensor(
+            &self.file,
+            &self.lm_head_name,
             &mut self.scratch.logits,
-            lm_head,
             &self.scratch.normed,
             self.vocab_size,
             self.d_model,
@@ -225,15 +229,12 @@ impl MambaModel {
         let dt_rank = self.dt_rank;
 
         let norm_w = tensor_slice(&self.file, &names.norm_w)?;
-        let in_proj_w = tensor_slice(&self.file, &names.in_proj_w)?;
         let conv1d_w = tensor_slice(&self.file, &names.conv1d_w)?;
         let conv1d_b = names
             .conv1d_b
             .as_deref()
             .map(|n| tensor_slice(&self.file, n))
             .transpose()?;
-        let x_proj_w = tensor_slice(&self.file, &names.x_proj_w)?;
-        let dt_proj_w = tensor_slice(&self.file, &names.dt_proj_w)?;
         let dt_proj_b = names
             .dt_proj_b
             .as_deref()
@@ -245,7 +246,6 @@ impl MambaModel {
             .as_deref()
             .map(|n| tensor_slice(&self.file, n))
             .transpose()?;
-        let out_proj_w = tensor_slice(&self.file, &names.out_proj_w)?;
 
         let (conv_state, ssm_state) = self
             .arena
@@ -253,7 +253,14 @@ impl MambaModel {
             .ok_or_else(|| anyhow!("invalid layer_idx {layer_idx}"))?;
 
         rmsnorm_f32(&mut self.scratch.normed, &self.scratch.hidden, norm_w, RMS_NORM_EPS)?;
-        matvec_f32(&mut self.scratch.xz, in_proj_w, &self.scratch.normed, 2 * d_inner, d_model)?;
+        matvec_tensor(
+            &self.file,
+            &names.in_proj_w,
+            &mut self.scratch.xz,
+            &self.scratch.normed,
+            2 * d_inner,
+            d_model,
+        )?;
 
         let (x_branch, z_branch) = self.scratch.xz.split_at(d_inner);
         conv1d_step_f32(
@@ -268,9 +275,10 @@ impl MambaModel {
         silu_f32(&mut self.scratch.x_act, &self.scratch.conv_out)?;
         silu_f32(&mut self.scratch.z_act, z_branch)?;
 
-        matvec_f32(
+        matvec_tensor(
+            &self.file,
+            &names.x_proj_w,
             &mut self.scratch.x_dbl,
-            x_proj_w,
             &self.scratch.x_act,
             dt_rank + 2 * d_state,
             d_inner,
@@ -279,7 +287,14 @@ impl MambaModel {
         let b = &self.scratch.x_dbl[dt_rank..dt_rank + d_state];
         let c = &self.scratch.x_dbl[dt_rank + d_state..];
 
-        matvec_f32(&mut self.scratch.dt_raw, dt_proj_w, dt_in, d_inner, dt_rank)?;
+        matvec_tensor(
+            &self.file,
+            &names.dt_proj_w,
+            &mut self.scratch.dt_raw,
+            dt_in,
+            d_inner,
+            dt_rank,
+        )?;
         if let Some(bias) = dt_proj_b {
             for (dst, &bv) in self.scratch.dt_raw.iter_mut().zip(bias.iter()) {
                 *dst += bv;
@@ -303,9 +318,10 @@ impl MambaModel {
             *y *= z;
         }
 
-        matvec_f32(
+        matvec_tensor(
+            &self.file,
+            &names.out_proj_w,
             &mut self.scratch.layer_out,
-            out_proj_w,
             &self.scratch.ssm_y,
             d_model,
             d_inner,
@@ -345,11 +361,82 @@ fn tensor_slice<'a>(file: &'a BssmFile, name: &str) -> Result<&'a [f32]> {
         .ok_or_else(|| anyhow!("tensor '{name}' missing or not aligned F32"))
 }
 
-fn require_tensor_shape(file: &BssmFile, name: &str, expected: &[usize]) -> Result<()> {
+fn matvec_tensor(
+    file: &BssmFile,
+    name: &str,
+    out: &mut [f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    let info = file
+        .tensor_info(name)
+        .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
+    match info.dtype {
+        DType::F32 => matvec_f32(out, tensor_slice(file, name)?, x, rows, cols),
+        dt @ (DType::Q8_0 | DType::Q4_0) => {
+            let bytes = file
+                .tensor_bytes(name)
+                .ok_or_else(|| anyhow!("missing bytes for '{name}'"))?;
+            matvec_quant_f32(dt, out, bytes, x, rows, cols)
+        }
+        other => bail!("unsupported matvec dtype {:?} for tensor '{name}'", other),
+    }
+}
+
+fn load_embedding_row(
+    file: &BssmFile,
+    name: &str,
+    tok: usize,
+    d_model: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let info = file
+        .tensor_info(name)
+        .ok_or_else(|| anyhow!("missing embedding tensor '{name}'"))?;
+    match info.dtype {
+        DType::F32 => {
+            let emb = tensor_slice(file, name)?;
+            let start = tok * d_model;
+            out.copy_from_slice(&emb[start..start + d_model]);
+            Ok(())
+        }
+        dt @ (DType::Q8_0 | DType::Q4_0) => {
+            let bytes = file
+                .tensor_bytes(name)
+                .ok_or_else(|| anyhow!("missing bytes for '{name}'"))?;
+            let block_bytes = if dt == DType::Q8_0 {
+                Q8_0_BLOCK_BYTES
+            } else {
+                Q4_0_BLOCK_BYTES
+            };
+            let row_bytes = (d_model / QK) * block_bytes;
+            let start = tok * row_bytes;
+            dequant_row_f32(dt, out, &bytes[start..start + row_bytes])
+        }
+        other => bail!("unsupported embedding dtype {:?}", other),
+    }
+}
+
+fn require_tensor_shape(
+    file: &BssmFile,
+    name: &str,
+    expected: &[usize],
+    allow_quantized: bool,
+) -> Result<()> {
     let info = file
         .tensor_info(name)
         .ok_or_else(|| anyhow!("missing required tensor '{name}'"))?;
-    ensure!(info.dtype == DType::F32, "tensor '{name}' must be F32");
+    let dtype_ok = if allow_quantized {
+        matches!(info.dtype, DType::F32 | DType::Q8_0 | DType::Q4_0)
+    } else {
+        info.dtype == DType::F32
+    };
+    ensure!(
+        dtype_ok,
+        "tensor '{name}' has unsupported dtype {:?} (allow_quantized={allow_quantized})",
+        info.dtype
+    );
     let expected_u64: Vec<u64> = expected.iter().map(|&d| d as u64).collect();
     ensure!(
         info.shape == expected_u64,
@@ -360,13 +447,13 @@ fn require_tensor_shape(file: &BssmFile, name: &str, expected: &[usize]) -> Resu
     Ok(())
 }
 
-fn optional_tensor_shape(
+fn optional_f32_tensor_shape(
     file: &BssmFile,
     name: String,
     expected: &[usize],
 ) -> Result<Option<String>> {
     if file.tensor_info(&name).is_some() {
-        require_tensor_shape(file, &name, expected)?;
+        require_tensor_shape(file, &name, expected, false)?;
         Ok(Some(name))
     } else {
         Ok(None)
@@ -391,17 +478,17 @@ fn validate_layer_tensors(
     let a_log = format!("{p}.mixer.A_log");
     let out_proj_w = format!("{p}.mixer.out_proj.weight");
 
-    require_tensor_shape(file, &norm_w, &[d_model])?;
-    require_tensor_shape(file, &in_proj_w, &[2 * d_inner, d_model])?;
-    require_tensor_shape(file, &conv1d_w, &[d_inner, d_conv])?;
-    require_tensor_shape(file, &x_proj_w, &[dt_rank + 2 * d_state, d_inner])?;
-    require_tensor_shape(file, &dt_proj_w, &[d_inner, dt_rank])?;
-    require_tensor_shape(file, &a_log, &[d_inner, d_state])?;
-    require_tensor_shape(file, &out_proj_w, &[d_model, d_inner])?;
+    require_tensor_shape(file, &norm_w, &[d_model], false)?;
+    require_tensor_shape(file, &in_proj_w, &[2 * d_inner, d_model], true)?;
+    require_tensor_shape(file, &conv1d_w, &[d_inner, d_conv], false)?;
+    require_tensor_shape(file, &x_proj_w, &[dt_rank + 2 * d_state, d_inner], true)?;
+    require_tensor_shape(file, &dt_proj_w, &[d_inner, dt_rank], true)?;
+    require_tensor_shape(file, &a_log, &[d_inner, d_state], false)?;
+    require_tensor_shape(file, &out_proj_w, &[d_model, d_inner], true)?;
 
-    let conv1d_b = optional_tensor_shape(file, format!("{p}.mixer.conv1d.bias"), &[d_inner])?;
-    let dt_proj_b = optional_tensor_shape(file, format!("{p}.mixer.dt_proj.bias"), &[d_inner])?;
-    let d_skip = optional_tensor_shape(file, format!("{p}.mixer.D"), &[d_inner])?;
+    let conv1d_b = optional_f32_tensor_shape(file, format!("{p}.mixer.conv1d.bias"), &[d_inner])?;
+    let dt_proj_b = optional_f32_tensor_shape(file, format!("{p}.mixer.dt_proj.bias"), &[d_inner])?;
+    let d_skip = optional_f32_tensor_shape(file, format!("{p}.mixer.D"), &[d_inner])?;
 
     Ok(LayerTensorNames {
         norm_w,
@@ -595,5 +682,127 @@ mod tests {
         let logits = model.forward_token(5).unwrap();
         assert_eq!(logits.len(), 32);
         assert!(logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn quantized_q8_0_and_q4_0_mamba_models_execute_and_track_f32_logits() {
+        use crate::quant::quantize_bssm_file;
+
+        // Use d_model=32 so all heavy projections have cols % 32 == 0 and get quantized.
+        let d_model = 32usize;
+        let expand = 2usize;
+        let d_inner = d_model * expand;
+        let d_state = 8usize;
+        let d_conv = 4usize;
+        let dt_rank = 32usize;
+        let vocab_size = 64usize;
+        let cfg = ModelConfig {
+            arch: ModelArch::Mamba2,
+            quant: DType::F32,
+            n_layers: 1,
+            d_model: d_model as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            expand: expand as u32,
+            n_heads: 4,
+            vocab_size: vocab_size as u32,
+            flags: FLAG_TIED_EMBEDDINGS,
+        };
+
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = vec![
+            (
+                "backbone.embeddings.weight".into(),
+                vec![vocab_size as u64, d_model as u64],
+                det_f32_bytes(vocab_size * d_model, 0.1),
+            ),
+            (
+                "backbone.norm_f.weight".into(),
+                vec![d_model as u64],
+                vec![1.0f32; d_model]
+                    .into_iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            ),
+            (
+                "backbone.layers.0.norm.weight".into(),
+                vec![d_model as u64],
+                vec![1.0f32; d_model]
+                    .into_iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            ),
+            (
+                "backbone.layers.0.mixer.in_proj.weight".into(),
+                vec![(2 * d_inner) as u64, d_model as u64],
+                det_f32_bytes(2 * d_inner * d_model, 1.2),
+            ),
+            (
+                "backbone.layers.0.mixer.conv1d.weight".into(),
+                vec![d_inner as u64, d_conv as u64],
+                det_f32_bytes(d_inner * d_conv, 1.3),
+            ),
+            (
+                "backbone.layers.0.mixer.x_proj.weight".into(),
+                vec![(dt_rank + 2 * d_state) as u64, d_inner as u64],
+                det_f32_bytes((dt_rank + 2 * d_state) * d_inner, 1.5),
+            ),
+            (
+                "backbone.layers.0.mixer.dt_proj.weight".into(),
+                vec![d_inner as u64, dt_rank as u64],
+                det_f32_bytes(d_inner * dt_rank, 1.6),
+            ),
+            (
+                "backbone.layers.0.mixer.A_log".into(),
+                vec![d_inner as u64, d_state as u64],
+                det_f32_bytes(d_inner * d_state, 1.8),
+            ),
+            (
+                "backbone.layers.0.mixer.out_proj.weight".into(),
+                vec![d_model as u64, d_inner as u64],
+                det_f32_bytes(d_model * d_inner, 1.9),
+            ),
+        ];
+
+        let f32_tmp = NamedTempFile::new().unwrap();
+        let inputs: Vec<TensorInput<'_>> = owned
+            .iter_mut()
+            .map(|(n, sh, d)| TensorInput {
+                name: n,
+                dtype: DType::F32,
+                shape: sh,
+                data: d,
+            })
+            .collect();
+        write_bssm_file(f32_tmp.path(), &cfg, &inputs).unwrap();
+
+        let q8_tmp = NamedTempFile::new().unwrap();
+        let rep8 = quantize_bssm_file(f32_tmp.path(), q8_tmp.path(), DType::Q8_0).unwrap();
+        assert_eq!(rep8.quantized_tensors, 5); // emb + in_proj + x_proj + dt_proj + out_proj
+
+        let q4_tmp = NamedTempFile::new().unwrap();
+        let rep4 = quantize_bssm_file(f32_tmp.path(), q4_tmp.path(), DType::Q4_0).unwrap();
+        assert_eq!(rep4.quantized_tensors, 5);
+
+        let mut m_f32 = MambaModel::from_bssm(BssmFile::open(f32_tmp.path(), true).unwrap()).unwrap();
+        let mut m_q8 = MambaModel::from_bssm(BssmFile::open(q8_tmp.path(), true).unwrap()).unwrap();
+        let mut m_q4 = MambaModel::from_bssm(BssmFile::open(q4_tmp.path(), true).unwrap()).unwrap();
+
+        let l_f32 = m_f32.forward_token(7).unwrap().to_vec();
+        let l_q8 = m_q8.forward_token(7).unwrap().to_vec();
+        let l_q4 = m_q4.forward_token(7).unwrap().to_vec();
+
+        let max_err_q8 = l_f32
+            .iter()
+            .zip(l_q8.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_err_q4 = l_f32
+            .iter()
+            .zip(l_q4.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+
+        assert!(max_err_q8 < 0.05, "Q8_0 logit error too high: {max_err_q8}");
+        assert!(max_err_q4 < 0.35, "Q4_0 logit error too high: {max_err_q4}");
     }
 }

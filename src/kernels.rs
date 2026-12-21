@@ -3,11 +3,32 @@
 //! Boundary discipline: all slice lengths are validated in Rust before
 //! crossing the `extern "C"` FFI boundary.
 
-use anyhow::{ensure, Result};
+use crate::format::DType;
+use crate::quant::{Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK};
+use anyhow::{bail, ensure, Result};
+use std::ffi::CStr;
+use std::os::raw::c_char;
 
 extern "C" {
+    fn bssm_simd_backend_name() -> *const c_char;
     fn bssm_rmsnorm_f32(out: *mut f32, x: *const f32, weight: *const f32, n: usize, eps: f32);
     fn bssm_matvec_f32(out: *mut f32, weight: *const f32, x: *const f32, rows: usize, cols: usize);
+    fn bssm_matvec_q8_0_f32(
+        out: *mut f32,
+        weight_q8: *const u8,
+        x: *const f32,
+        rows: usize,
+        cols: usize,
+    );
+    fn bssm_matvec_q4_0_f32(
+        out: *mut f32,
+        weight_q4: *const u8,
+        x: *const f32,
+        rows: usize,
+        cols: usize,
+    );
+    fn bssm_dequant_row_q8_0(out: *mut f32, row_q8: *const u8, cols: usize);
+    fn bssm_dequant_row_q4_0(out: *mut f32, row_q4: *const u8, cols: usize);
     fn bssm_silu_f32(out: *mut f32, x: *const f32, n: usize);
     fn bssm_conv1d_step_f32(
         out: *mut f32,
@@ -50,6 +71,13 @@ extern "C" {
     );
 }
 
+/// Active C11 SIMD backend compiled into the kernel library (`"avx512"`, `"avx2"`, or `"scalar"`).
+pub fn simd_backend_name() -> &'static str {
+    unsafe { CStr::from_ptr(bssm_simd_backend_name()) }
+        .to_str()
+        .unwrap_or("unknown")
+}
+
 pub fn rmsnorm_f32(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<()> {
     let n = x.len();
     ensure!(out.len() == n && weight.len() == n, "rmsnorm_f32 length mismatch");
@@ -62,6 +90,49 @@ pub fn matvec_f32(out: &mut [f32], weight: &[f32], x: &[f32], rows: usize, cols:
     ensure!(x.len() == cols, "matvec_f32 x length != cols");
     ensure!(weight.len() == rows * cols, "matvec_f32 weight length != rows * cols");
     unsafe { bssm_matvec_f32(out.as_mut_ptr(), weight.as_ptr(), x.as_ptr(), rows, cols) };
+    Ok(())
+}
+
+/// On-the-fly quantized SIMD GEMV for `Q8_0` or `Q4_0` weights.
+pub fn matvec_quant_f32(
+    dtype: DType,
+    out: &mut [f32],
+    weight: &[u8],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    let (block_bytes, kernel): (
+        usize,
+        unsafe extern "C" fn(*mut f32, *const u8, *const f32, usize, usize),
+    ) = match dtype {
+        DType::Q8_0 => (Q8_0_BLOCK_BYTES, bssm_matvec_q8_0_f32),
+        DType::Q4_0 => (Q4_0_BLOCK_BYTES, bssm_matvec_q4_0_f32),
+        other => bail!("matvec_quant_f32 does not support {:?}", other),
+    };
+    ensure!(cols.is_multiple_of(QK), "quantized matvec cols must be multiple of {QK}");
+    ensure!(out.len() == rows && x.len() == cols, "quantized matvec io mismatch");
+    let expected = rows * (cols / QK) * block_bytes;
+    ensure!(weight.len() == expected, "quantized matvec weight bytes mismatch");
+    unsafe { kernel(out.as_mut_ptr(), weight.as_ptr(), x.as_ptr(), rows, cols) };
+    Ok(())
+}
+
+/// Dequantize a single `Q8_0` or `Q4_0` row into `out`.
+pub fn dequant_row_f32(dtype: DType, out: &mut [f32], row_bytes: &[u8]) -> Result<()> {
+    let (block_bytes, kernel): (usize, unsafe extern "C" fn(*mut f32, *const u8, usize)) =
+        match dtype {
+            DType::Q8_0 => (Q8_0_BLOCK_BYTES, bssm_dequant_row_q8_0),
+            DType::Q4_0 => (Q4_0_BLOCK_BYTES, bssm_dequant_row_q4_0),
+            other => bail!("dequant_row_f32 does not support {:?}", other),
+        };
+    let cols = out.len();
+    ensure!(cols.is_multiple_of(QK), "dequant row cols must be multiple of {QK}");
+    ensure!(
+        row_bytes.len() == (cols / QK) * block_bytes,
+        "dequant row byte length mismatch"
+    );
+    unsafe { kernel(out.as_mut_ptr(), row_bytes.as_ptr(), cols) };
     Ok(())
 }
 
@@ -324,5 +395,53 @@ mod tests {
 
         assert_close(&rec_x1, &x1, 1e-6);
         assert_close(&rec_x2, &x2, 1e-6);
+    }
+
+    #[test]
+    fn c11_simd_q8_0_and_q4_0_matvec_match_dequantized_f32() {
+        use crate::quant::{dequantize_q4_0, dequantize_q8_0, quantize_q4_0, quantize_q8_0};
+        let rows = 4;
+        let cols = 64;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.17).sin() * 1.5)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.31).cos()).collect();
+
+        // Q8_0 SIMD GEMV vs dequantized F32 GEMV (exact mathematical parity)
+        let q8 = quantize_q8_0(&w).unwrap();
+        let w_deq8 = dequantize_q8_0(&q8).unwrap();
+        let mut out_q8 = vec![0.0f32; rows];
+        let mut out_ref8 = vec![0.0f32; rows];
+        matvec_quant_f32(DType::Q8_0, &mut out_q8, &q8, &x, rows, cols).unwrap();
+        matvec_f32(&mut out_ref8, &w_deq8, &x, rows, cols).unwrap();
+        assert_close(&out_q8, &out_ref8, 1e-4);
+
+        // Q4_0 SIMD GEMV vs dequantized F32 GEMV (exact mathematical parity)
+        let q4 = quantize_q4_0(&w).unwrap();
+        let w_deq4 = dequantize_q4_0(&q4).unwrap();
+        let mut out_q4 = vec![0.0f32; rows];
+        let mut out_ref4 = vec![0.0f32; rows];
+        matvec_quant_f32(DType::Q4_0, &mut out_q4, &q4, &x, rows, cols).unwrap();
+        matvec_f32(&mut out_ref4, &w_deq4, &x, rows, cols).unwrap();
+        assert_close(&out_q4, &out_ref4, 1e-4);
+
+        // Row dequant helpers match Rust dequantizers
+        let mut row0_q8 = vec![0.0f32; cols];
+        dequant_row_f32(
+            DType::Q8_0,
+            &mut row0_q8,
+            &q8[..(cols / QK) * Q8_0_BLOCK_BYTES],
+        )
+        .unwrap();
+        assert_close(&row0_q8, &w_deq8[..cols], 1e-6);
+
+        let mut row0_q4 = vec![0.0f32; cols];
+        dequant_row_f32(
+            DType::Q4_0,
+            &mut row0_q4,
+            &q4[..(cols / QK) * Q4_0_BLOCK_BYTES],
+        )
+        .unwrap();
+        assert_close(&row0_q4, &w_deq4[..cols], 1e-6);
     }
 }
