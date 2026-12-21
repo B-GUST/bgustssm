@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use bgustssm::{
     convert_hf_dir_to_bssm, quantize_bssm_file, simd_backend_name, BssmFile, DType, MambaModel,
-    ModelArch, Sampler, SamplingParams, SsmStateArena,
+    ModelArch, PagerConfig, Sampler, SamplingParams, SsmStateArena, WeightPager,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -104,6 +104,21 @@ enum Command {
         /// Execution backend (`cpu` SIMD or `cuda` GPU Mega-Kernel).
         #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
         device: DeviceArg,
+    },
+    /// Benchmark Colibri-style 3-tier paging (VRAM <-> Pinned RAM <-> NVMe mmap) under strict budgets.
+    PagerBench {
+        /// Path to the `.bssm` file.
+        #[arg(long)]
+        model: PathBuf,
+        /// Hard VRAM budget in MiB (can be smaller than the model to exercise LRU eviction).
+        #[arg(long, default_value_t = 32)]
+        vram_mib: usize,
+        /// Hard host pinned RAM budget in MiB.
+        #[arg(long, default_value_t = 128)]
+        ram_mib: usize,
+        /// Number of full sequential passes over all layers.
+        #[arg(long, default_value_t = 3)]
+        passes: usize,
     },
     /// Run autoregressive token generation with constant O(1) SSM state memory.
     Generate {
@@ -258,6 +273,48 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Command::PagerBench {
+            model,
+            vram_mib,
+            ram_mib,
+            passes,
+        } => {
+            let file = BssmFile::open(&model, false)?;
+            let total_weight_bytes: u64 = file.tensors().iter().map(|t| t.byte_len).sum();
+            let mut pager = WeightPager::new(
+                &file,
+                PagerConfig {
+                    vram_budget_bytes: vram_mib * 1024 * 1024,
+                    ram_budget_bytes: ram_mib * 1024 * 1024,
+                    prefetch_depth: 1,
+                },
+            )?;
+            let n_layers = file.config.n_layers as usize;
+            let t0 = Instant::now();
+            let mut tensors_fetched = 0usize;
+            for _ in 0..passes {
+                for l in 0..n_layers {
+                    tensors_fetched += pager.prefetch_layer(l)?;
+                }
+            }
+            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+            let stats = pager.stats().clone();
+            let h2d_gb_s = (stats.h2d_bytes_transferred as f64) / (1024.0 * 1024.0 * 1024.0) / elapsed;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "model": model,
+                    "cuda_enabled": cfg!(feature = "cuda"),
+                    "total_model_bytes": total_weight_bytes,
+                    "n_layers": n_layers,
+                    "passes": passes,
+                    "tensors_fetched": tensors_fetched,
+                    "elapsed_secs": elapsed,
+                    "effective_h2d_gb_per_sec": h2d_gb_s,
+                    "stats": stats,
+                }))?
+            );
         }
         Command::Generate {
             model,

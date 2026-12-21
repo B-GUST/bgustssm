@@ -10,9 +10,9 @@
 use crc32fast::Hasher;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use thiserror::Error;
 
@@ -65,6 +65,8 @@ pub enum FormatError {
     InvalidTensorName(String),
     #[error("invalid tensor shape for '{name}': {detail}")]
     InvalidShape { name: String, detail: &'static str },
+    #[error("stream writer tensor capacity exceeded (max {max})")]
+    TensorCapacityExceeded { max: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,104 +395,159 @@ pub fn align_up(value: usize, align: usize) -> usize {
     }
 }
 
+/// Out-of-core streaming `.bssm` v1 writer (`O(1 tensor)` RAM).
+///
+/// Reserves the 4096-byte aligned header + directory table at the start of the
+/// file, streams each tensor payload directly to disk with page alignment and
+/// CRC32 hashing, and writes the finalized directory + header CRC on [`finish`].
+pub struct BssmStreamWriter {
+    file: BufWriter<File>,
+    config: ModelConfig,
+    max_tensors: usize,
+    data_offset: usize,
+    cur_offset: u64,
+    entries: Vec<TensorInfo>,
+    seen_names: HashSet<String>,
+}
+
+impl BssmStreamWriter {
+    /// Create a streaming `.bssm` file reserving directory slots for up to `max_tensors`.
+    pub fn create(
+        path: impl AsRef<Path>,
+        config: &ModelConfig,
+        max_tensors: usize,
+    ) -> Result<Self, FormatError> {
+        config.validate()?;
+        let table_end = HEADER_SIZE + max_tensors * TENSOR_ENTRY_SIZE;
+        let data_offset = align_up(table_end.max(PAGE_ALIGNMENT), PAGE_ALIGNMENT);
+
+        let mut file = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+        let zeros = [0u8; PAGE_ALIGNMENT];
+        let mut remaining = data_offset;
+        while remaining > 0 {
+            let chunk = remaining.min(PAGE_ALIGNMENT);
+            file.write_all(&zeros[..chunk])?;
+            remaining -= chunk;
+        }
+
+        Ok(Self {
+            file,
+            config: config.clone(),
+            max_tensors,
+            data_offset,
+            cur_offset: data_offset as u64,
+            entries: Vec::with_capacity(max_tensors),
+            seen_names: HashSet::with_capacity(max_tensors),
+        })
+    }
+
+    /// Stream a single validated, 4096-byte page-aligned tensor payload to disk.
+    pub fn write_tensor(
+        &mut self,
+        name: &str,
+        dtype: DType,
+        shape: &[u64],
+        data: &[u8],
+    ) -> Result<(), FormatError> {
+        if self.entries.len() >= self.max_tensors {
+            return Err(FormatError::TensorCapacityExceeded {
+                max: self.max_tensors,
+            });
+        }
+        if name.is_empty() || name.len() > 63 {
+            return Err(FormatError::InvalidTensorName(name.to_string()));
+        }
+        if !self.seen_names.insert(name.to_string()) {
+            return Err(FormatError::DuplicateTensor(name.to_string()));
+        }
+        if shape.is_empty() || shape.len() > 4 || shape.contains(&0) {
+            return Err(FormatError::InvalidShape {
+                name: name.to_string(),
+                detail: "ndim must be 1..=4 with non-zero dimensions",
+            });
+        }
+        let elems = shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| FormatError::InvalidShape {
+                name: name.to_string(),
+                detail: "element count overflow",
+            })?;
+        let expected_len = dtype.expected_byte_len(elems).ok_or_else(|| {
+            FormatError::InvalidShape {
+                name: name.to_string(),
+                detail: "element count incompatible with dtype block size",
+            }
+        })?;
+        if data.len() as u64 != expected_len {
+            return Err(FormatError::InvalidShape {
+                name: name.to_string(),
+                detail: "payload byte length does not match shape * dtype",
+            });
+        }
+
+        let info = TensorInfo {
+            name: name.to_string(),
+            dtype,
+            shape: shape.to_vec(),
+            byte_offset: self.cur_offset,
+            byte_len: data.len() as u64,
+            data_crc32: crc32fast::hash(data),
+        };
+
+        self.file.write_all(data)?;
+        let end = (self.cur_offset as usize) + data.len();
+        let next_aligned = align_up(end, PAGE_ALIGNMENT);
+        let pad = next_aligned - end;
+        if pad > 0 {
+            let zeros = [0u8; PAGE_ALIGNMENT];
+            self.file.write_all(&zeros[..pad])?;
+        }
+
+        self.cur_offset = next_aligned as u64;
+        self.entries.push(info);
+        Ok(())
+    }
+
+    /// Finalize the `.bssm` header and tensor directory with verified CRC32.
+    pub fn finish(mut self) -> Result<(), FormatError> {
+        self.file.flush()?;
+
+        let mut table_buf = Vec::with_capacity(self.entries.len() * TENSOR_ENTRY_SIZE);
+        for info in &self.entries {
+            encode_tensor_entry(info, &mut table_buf);
+        }
+
+        let mut header = [0u8; HEADER_SIZE];
+        encode_header_prefix(
+            &self.config,
+            self.entries.len() as u32,
+            self.data_offset as u32,
+            &mut header[..56],
+        );
+        let crc = compute_header_table_crc(&header[..56], &table_buf);
+        header[56..60].copy_from_slice(&crc.to_le_bytes());
+        header[60..64].copy_from_slice(&self.config.flags.to_le_bytes());
+
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&header)?;
+        self.file.write_all(&table_buf)?;
+        self.file.flush()?;
+        Ok(())
+    }
+}
+
 /// Write a validated, 4096-byte page-aligned `.bssm` v1 file.
 pub fn write_bssm_file(
     path: impl AsRef<Path>,
     config: &ModelConfig,
     tensors: &[TensorInput<'_>],
 ) -> Result<(), FormatError> {
-    config.validate()?;
-
-    let table_end = HEADER_SIZE + tensors.len() * TENSOR_ENTRY_SIZE;
-    let data_offset = align_up(table_end.max(PAGE_ALIGNMENT), PAGE_ALIGNMENT);
-
-    let mut entries = Vec::with_capacity(tensors.len());
-    let mut cur_offset = data_offset as u64;
-
+    let mut writer = BssmStreamWriter::create(path, config, tensors.len())?;
     for t in tensors {
-        if t.name.is_empty() || t.name.len() > 63 {
-            return Err(FormatError::InvalidTensorName(t.name.to_string()));
-        }
-        if t.shape.is_empty() || t.shape.len() > 4 || t.shape.contains(&0) {
-            return Err(FormatError::InvalidShape {
-                name: t.name.to_string(),
-                detail: "ndim must be 1..=4 with non-zero dimensions",
-            });
-        }
-        let elems = t
-            .shape
-            .iter()
-            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| FormatError::InvalidShape {
-                name: t.name.to_string(),
-                detail: "element count overflow",
-            })?;
-        let expected_len = t.dtype.expected_byte_len(elems).ok_or_else(|| {
-            FormatError::InvalidShape {
-                name: t.name.to_string(),
-                detail: "element count incompatible with dtype block size",
-            }
-        })?;
-        if t.data.len() as u64 != expected_len {
-            return Err(FormatError::InvalidShape {
-                name: t.name.to_string(),
-                detail: "payload byte length does not match shape * dtype",
-            });
-        }
-
-        let info = TensorInfo {
-            name: t.name.to_string(),
-            dtype: t.dtype,
-            shape: t.shape.to_vec(),
-            byte_offset: cur_offset,
-            byte_len: t.data.len() as u64,
-            data_crc32: crc32fast::hash(t.data),
-        };
-        entries.push(info);
-        cur_offset = align_up((cur_offset as usize) + t.data.len(), PAGE_ALIGNMENT) as u64;
+        writer.write_tensor(t.name, t.dtype, t.shape, t.data)?;
     }
-
-    let mut table_buf = Vec::with_capacity(entries.len() * TENSOR_ENTRY_SIZE);
-    for info in &entries {
-        encode_tensor_entry(info, &mut table_buf);
-    }
-
-    let mut header = [0u8; HEADER_SIZE];
-    encode_header_prefix(
-        config,
-        entries.len() as u32,
-        data_offset as u32,
-        &mut header[..56],
-    );
-    let crc = compute_header_table_crc(&header[..56], &table_buf);
-    header[56..60].copy_from_slice(&crc.to_le_bytes());
-    header[60..64].copy_from_slice(&config.flags.to_le_bytes());
-
-    let mut file = File::create(path)?;
-    file.write_all(&header)?;
-    file.write_all(&table_buf)?;
-    let pad_header = data_offset - table_end;
-    if pad_header > 0 {
-        file.write_all(&vec![0u8; pad_header])?;
-    }
-
-    for (idx, t) in tensors.iter().enumerate() {
-        file.write_all(t.data)?;
-        let next_start = if idx + 1 < entries.len() {
-            entries[idx + 1].byte_offset as usize
-        } else {
-            align_up(
-                (entries[idx].byte_offset as usize) + t.data.len(),
-                PAGE_ALIGNMENT,
-            )
-        };
-        let written_end = (entries[idx].byte_offset as usize) + t.data.len();
-        if next_start > written_end {
-            file.write_all(&vec![0u8; next_start - written_end])?;
-        }
-    }
-    file.flush()?;
-    Ok(())
+    writer.finish()
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> u32 {
@@ -778,5 +835,23 @@ mod tests {
             cfg.validate(),
             Err(FormatError::InvalidHyperparam { field: "d_conv", .. })
         ));
+    }
+
+    #[test]
+    fn stream_writer_handles_overprovisioned_capacity_with_valid_crc() {
+        let tmp = NamedTempFile::new().unwrap();
+        let cfg = sample_config();
+        let w1 = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let w2 = f32_bytes(&[5.0, -6.0, 7.5, 8.25]);
+
+        let mut writer = BssmStreamWriter::create(tmp.path(), &cfg, 16).unwrap();
+        writer.write_tensor("a", DType::F32, &[4], &w1).unwrap();
+        writer.write_tensor("b", DType::F32, &[4], &w2).unwrap();
+        writer.finish().unwrap();
+
+        let loaded = BssmFile::open(tmp.path(), true).unwrap();
+        assert_eq!(loaded.tensors().len(), 2);
+        assert_eq!(loaded.tensor_f32("a").unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(loaded.tensor_f32("b").unwrap(), vec![5.0, -6.0, 7.5, 8.25]);
     }
 }
