@@ -22,6 +22,7 @@ typedef struct BssmCudaConfig {
     uint32_t d_state;
     uint32_t d_conv;
     uint32_t dt_rank;
+    uint32_t max_d_ff;       /* 0 if no layer has SwiGLU MLP */
     uint32_t vocab_size;
     uint32_t use_reversible;
     uint32_t tied_embeddings;
@@ -53,7 +54,47 @@ typedef struct BssmCudaLayerWeightsHost {
     const void* out_proj_w;
     size_t out_proj_bytes;
     uint32_t out_proj_dtype;
+
+    /* Optional MOHAWK preserved SwiGLU MLP block (d_ff == 0 when absent) */
+    uint32_t d_ff;
+    const float* post_norm_w;
+    const void* gate_proj_w;
+    size_t gate_proj_bytes;
+    uint32_t gate_proj_dtype;
+    const void* up_proj_w;
+    size_t up_proj_bytes;
+    uint32_t up_proj_dtype;
+    const void* down_proj_w;
+    size_t down_proj_bytes;
+    uint32_t down_proj_dtype;
 } BssmCudaLayerWeightsHost;
+
+/* Device-resident pointer view for WeightPager paged execution (non-owning). */
+typedef struct BssmCudaLayerWeightsDev {
+    const float* norm_w;
+    const void* in_proj_w;
+    uint32_t in_proj_dtype;
+    const float* conv1d_w;
+    const float* conv1d_b; /* nullable */
+    const void* x_proj_w;
+    uint32_t x_proj_dtype;
+    const void* dt_proj_w;
+    uint32_t dt_proj_dtype;
+    const float* dt_proj_b; /* nullable */
+    const float* a_log;
+    const float* d_skip; /* nullable */
+    const void* out_proj_w;
+    uint32_t out_proj_dtype;
+
+    uint32_t d_ff;
+    const float* post_norm_w;
+    const void* gate_proj_w;
+    uint32_t gate_proj_dtype;
+    const void* up_proj_w;
+    uint32_t up_proj_dtype;
+    const void* down_proj_w;
+    uint32_t down_proj_dtype;
+} BssmCudaLayerWeightsDev;
 
 /* Query active CUDA device info. Returns 0 on success. */
 int bssm_cuda_device_info(
@@ -89,6 +130,33 @@ int bssm_cuda_ctx_reset(BssmCudaContext* ctx);
 int bssm_cuda_forward_token(
     BssmCudaContext* ctx,
     uint32_t token_id,
+    float* out_logits_host
+);
+
+/* --- Phase 4 Paged Execution Context (O(1) VRAM Arena + WeightPager Device Pointers) --- */
+BssmCudaContext* bssm_cuda_ctx_create_paged(
+    const BssmCudaConfig* cfg,
+    size_t* out_vram_arena_bytes
+);
+
+int bssm_cuda_embed_step_dev(
+    BssmCudaContext* ctx,
+    uint32_t token_id,
+    const void* emb_dev_ptr,
+    uint32_t emb_dtype
+);
+
+int bssm_cuda_layer_step_dev(
+    BssmCudaContext* ctx,
+    uint32_t layer_idx,
+    const BssmCudaLayerWeightsDev* layer_dev
+);
+
+int bssm_cuda_head_step_dev(
+    BssmCudaContext* ctx,
+    const float* norm_f_dev_ptr,
+    const void* lm_head_dev_ptr,
+    uint32_t lm_head_dtype,
     float* out_logits_host
 );
 

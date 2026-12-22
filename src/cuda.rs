@@ -3,7 +3,10 @@
 //! Keeps all model weights (F32, Q8_0, or Q4_0 — dequantized on-the-fly in GPU registers)
 //! and the constant O(1) recurrent SSM/Conv1D arena resident in GPU VRAM.
 
-use crate::format::{BssmFile, DType, ModelArch, ModelConfig, FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS};
+use crate::format::{
+    BssmFile, DType, ModelArch, ModelConfig, FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS,
+};
+use crate::pager::{PagerConfig, PagerStats, WeightPager};
 use anyhow::{anyhow, ensure, Result};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::NonNull;
@@ -23,6 +26,7 @@ struct BssmCudaConfig {
     d_state: u32,
     d_conv: u32,
     dt_rank: u32,
+    max_d_ff: u32,
     vocab_size: u32,
     use_reversible: u32,
     tied_embeddings: u32,
@@ -49,6 +53,43 @@ struct BssmCudaLayerWeightsHost {
     out_proj_w: *const c_void,
     out_proj_bytes: usize,
     out_proj_dtype: u32,
+    d_ff: u32,
+    post_norm_w: *const f32,
+    gate_proj_w: *const c_void,
+    gate_proj_bytes: usize,
+    gate_proj_dtype: u32,
+    up_proj_w: *const c_void,
+    up_proj_bytes: usize,
+    up_proj_dtype: u32,
+    down_proj_w: *const c_void,
+    down_proj_bytes: usize,
+    down_proj_dtype: u32,
+}
+
+#[repr(C)]
+struct BssmCudaLayerWeightsDev {
+    norm_w: *const f32,
+    in_proj_w: *const c_void,
+    in_proj_dtype: u32,
+    conv1d_w: *const f32,
+    conv1d_b: *const f32,
+    x_proj_w: *const c_void,
+    x_proj_dtype: u32,
+    dt_proj_w: *const c_void,
+    dt_proj_dtype: u32,
+    dt_proj_b: *const f32,
+    a_log: *const f32,
+    d_skip: *const f32,
+    out_proj_w: *const c_void,
+    out_proj_dtype: u32,
+    d_ff: u32,
+    post_norm_w: *const f32,
+    gate_proj_w: *const c_void,
+    gate_proj_dtype: u32,
+    up_proj_w: *const c_void,
+    up_proj_dtype: u32,
+    down_proj_w: *const c_void,
+    down_proj_dtype: u32,
 }
 
 extern "C" {
@@ -80,6 +121,32 @@ extern "C" {
     fn bssm_cuda_forward_token(
         ctx: *mut BssmCudaContext,
         token_id: u32,
+        out_logits_host: *mut f32,
+    ) -> c_int;
+
+    fn bssm_cuda_ctx_create_paged(
+        cfg: *const BssmCudaConfig,
+        out_vram_arena_bytes: *mut usize,
+    ) -> *mut BssmCudaContext;
+
+    fn bssm_cuda_embed_step_dev(
+        ctx: *mut BssmCudaContext,
+        token_id: u32,
+        emb_dev_ptr: *const c_void,
+        emb_dtype: u32,
+    ) -> c_int;
+
+    fn bssm_cuda_layer_step_dev(
+        ctx: *mut BssmCudaContext,
+        layer_idx: u32,
+        layer_dev: *const BssmCudaLayerWeightsDev,
+    ) -> c_int;
+
+    fn bssm_cuda_head_step_dev(
+        ctx: *mut BssmCudaContext,
+        norm_f_dev_ptr: *const f32,
+        lm_head_dev_ptr: *const c_void,
+        lm_head_dtype: u32,
         out_logits_host: *mut f32,
     ) -> c_int;
 
@@ -390,12 +457,66 @@ impl CudaMambaModel {
             };
 
         let mut host_layers = Vec::with_capacity(n_layers);
+        let mut max_d_ff = 0u32;
         for i in 0..n_layers {
             let p = format!("backbone.layers.{i}");
             let (in_b, in_dt) = require_raw_tensor(file, &format!("{p}.mixer.in_proj.weight"))?;
             let (xp_b, xp_dt) = require_raw_tensor(file, &format!("{p}.mixer.x_proj.weight"))?;
             let (dt_b, dt_dt) = require_raw_tensor(file, &format!("{p}.mixer.dt_proj.weight"))?;
             let (op_b, op_dt) = require_raw_tensor(file, &format!("{p}.mixer.out_proj.weight"))?;
+
+            let gate_name = format!("{p}.mlp.gate_proj.weight");
+            let (
+                d_ff,
+                post_norm_w,
+                gate_proj_w,
+                gate_proj_bytes,
+                gate_proj_dtype,
+                up_proj_w,
+                up_proj_bytes,
+                up_proj_dtype,
+                down_proj_w,
+                down_proj_bytes,
+                down_proj_dtype,
+            ) = if let Some(gate_info) = file.tensor_info(&gate_name) {
+                ensure!(
+                    gate_info.shape.len() == 2 && gate_info.shape[1] as usize == d_model,
+                    "layer {i} mlp.gate_proj.weight shape mismatch"
+                );
+                let d_ff_u = gate_info.shape[0] as u32;
+                max_d_ff = max_d_ff.max(d_ff_u);
+                let pn = require_f32_ptr(file, &format!("{p}.mlp.post_norm.weight"))?;
+                let (gb, gdt) = require_raw_tensor(file, &gate_name)?;
+                let (ub, udt) = require_raw_tensor(file, &format!("{p}.mlp.up_proj.weight"))?;
+                let (db, ddt) = require_raw_tensor(file, &format!("{p}.mlp.down_proj.weight"))?;
+                (
+                    d_ff_u,
+                    pn,
+                    gb.as_ptr() as *const c_void,
+                    gb.len(),
+                    gdt,
+                    ub.as_ptr() as *const c_void,
+                    ub.len(),
+                    udt,
+                    db.as_ptr() as *const c_void,
+                    db.len(),
+                    ddt,
+                )
+            } else {
+                (
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            };
 
             host_layers.push(BssmCudaLayerWeightsHost {
                 norm_w: require_f32_ptr(file, &format!("{p}.norm.weight"))?,
@@ -416,6 +537,17 @@ impl CudaMambaModel {
                 out_proj_w: op_b.as_ptr() as *const c_void,
                 out_proj_bytes: op_b.len(),
                 out_proj_dtype: op_dt,
+                d_ff,
+                post_norm_w,
+                gate_proj_w,
+                gate_proj_bytes,
+                gate_proj_dtype,
+                up_proj_w,
+                up_proj_bytes,
+                up_proj_dtype,
+                down_proj_w,
+                down_proj_bytes,
+                down_proj_dtype,
             });
         }
 
@@ -426,6 +558,7 @@ impl CudaMambaModel {
             d_state: d_state as u32,
             d_conv: d_conv as u32,
             dt_rank: dt_rank as u32,
+            max_d_ff,
             vocab_size: vocab_size as u32,
             use_reversible: u32::from(use_reversible),
             tied_embeddings: tied_flag,
@@ -503,6 +636,365 @@ impl CudaMambaModel {
     }
 }
 
+struct PagedLayerSpec {
+    norm_id: usize,
+    in_proj_id: usize,
+    in_proj_dtype: u32,
+    conv1d_w_id: usize,
+    conv1d_b_id: Option<usize>,
+    x_proj_id: usize,
+    x_proj_dtype: u32,
+    dt_proj_id: usize,
+    dt_proj_dtype: u32,
+    dt_proj_b_id: Option<usize>,
+    a_log_id: usize,
+    d_skip_id: Option<usize>,
+    out_proj_id: usize,
+    out_proj_dtype: u32,
+    mlp: Option<PagedMlpSpec>,
+}
+
+struct PagedMlpSpec {
+    d_ff: u32,
+    post_norm_id: usize,
+    gate_proj_id: usize,
+    gate_proj_dtype: u32,
+    up_proj_id: usize,
+    up_proj_dtype: u32,
+    down_proj_id: usize,
+    down_proj_dtype: u32,
+}
+
+impl PagedLayerSpec {
+    fn all_ids(&self) -> Vec<usize> {
+        let mut ids = vec![
+            self.norm_id,
+            self.in_proj_id,
+            self.conv1d_w_id,
+            self.x_proj_id,
+            self.dt_proj_id,
+            self.a_log_id,
+            self.out_proj_id,
+        ];
+        if let Some(id) = self.conv1d_b_id {
+            ids.push(id);
+        }
+        if let Some(id) = self.dt_proj_b_id {
+            ids.push(id);
+        }
+        if let Some(id) = self.d_skip_id {
+            ids.push(id);
+        }
+        if let Some(m) = &self.mlp {
+            ids.push(m.post_norm_id);
+            ids.push(m.gate_proj_id);
+            ids.push(m.up_proj_id);
+            ids.push(m.down_proj_id);
+        }
+        ids
+    }
+}
+
+/// Colibri-style 3-Tier Paged CUDA Mamba-2 / ReversibleMamba2 engine (`VRAM <-> Pinned RAM <-> NVMe mmap`).
+///
+/// Runs `.bssm` models (including MOHAWK SwiGLU MLPs) strictly inside `PagerConfig::vram_budget_bytes`
+/// even when the total model size exceeds GPU VRAM, maintaining an O(1) VRAM state arena.
+pub struct CudaPagedMambaModel<'a> {
+    ctx: NonNull<BssmCudaContext>,
+    pager: WeightPager<'a>,
+    config: ModelConfig,
+    emb_id: usize,
+    emb_dtype: u32,
+    norm_f_id: usize,
+    lm_head_id: usize,
+    lm_head_dtype: u32,
+    layers: Vec<PagedLayerSpec>,
+    logits_host: Vec<f32>,
+    vram_arena_bytes: usize,
+    steps_processed: u64,
+}
+
+unsafe impl<'a> Send for CudaPagedMambaModel<'a> {}
+
+impl<'a> Drop for CudaPagedMambaModel<'a> {
+    fn drop(&mut self) {
+        unsafe { bssm_cuda_ctx_destroy(self.ctx.as_ptr()) };
+    }
+}
+
+impl<'a> CudaPagedMambaModel<'a> {
+    /// Initialize a paged CUDA engine enforcing `pager_cfg` over `file`.
+    pub fn from_bssm_paged(file: &'a BssmFile, pager_cfg: PagerConfig) -> Result<Self> {
+        let cfg = &file.config;
+        let d_model = cfg.d_model as usize;
+        let d_inner = cfg.d_inner().ok_or_else(|| anyhow!("d_inner overflow"))?;
+        let d_state = cfg.d_state as usize;
+        let d_conv = cfg.d_conv as usize;
+        let vocab_size = cfg.vocab_size as usize;
+        let n_layers = cfg.n_layers as usize;
+
+        let use_reversible = cfg.arch == ModelArch::ReversibleMamba2
+            || (cfg.flags & FLAG_REVERSIBLE_COUPLING) != 0;
+        if use_reversible {
+            ensure!(d_model.is_multiple_of(2), "reversible coupling requires even d_model");
+        }
+
+        let dt_proj0 = file
+            .tensor_info("backbone.layers.0.mixer.dt_proj.weight")
+            .ok_or_else(|| anyhow!("missing layer 0 dt_proj.weight"))?;
+        let dt_rank = dt_proj0.shape[1] as usize;
+
+        let pager = WeightPager::new(file, pager_cfg)?;
+        let req_id_dt = |name: &str| -> Result<(usize, u32)> {
+            let id = pager
+                .tensor_id(name)
+                .ok_or_else(|| anyhow!("missing required tensor '{name}'"))?;
+            let info = file
+                .tensor_info(name)
+                .ok_or_else(|| anyhow!("missing tensor info '{name}'"))?;
+            Ok((id, dtype_code(info.dtype)?))
+        };
+        let req_id = |name: &str| -> Result<usize> {
+            pager
+                .tensor_id(name)
+                .ok_or_else(|| anyhow!("missing required tensor '{name}'"))
+        };
+
+        let (emb_id, emb_dtype) = req_id_dt("backbone.embeddings.weight")?;
+        let norm_f_id = req_id("backbone.norm_f.weight")?;
+        let (lm_head_id, lm_head_dtype, tied_flag) =
+            if pager.tensor_id("lm_head.weight").is_some() {
+                let (id, dt) = req_id_dt("lm_head.weight")?;
+                (id, dt, 0u32)
+            } else if (cfg.flags & FLAG_TIED_EMBEDDINGS) != 0 {
+                (emb_id, emb_dtype, 1u32)
+            } else {
+                return Err(anyhow!(
+                    "missing 'lm_head.weight' and FLAG_TIED_EMBEDDINGS not set"
+                ));
+            };
+
+        let mut layers = Vec::with_capacity(n_layers);
+        let mut max_d_ff = 0u32;
+        for i in 0..n_layers {
+            let p = format!("backbone.layers.{i}");
+            let (in_proj_id, in_proj_dtype) = req_id_dt(&format!("{p}.mixer.in_proj.weight"))?;
+            let (x_proj_id, x_proj_dtype) = req_id_dt(&format!("{p}.mixer.x_proj.weight"))?;
+            let (dt_proj_id, dt_proj_dtype) = req_id_dt(&format!("{p}.mixer.dt_proj.weight"))?;
+            let (out_proj_id, out_proj_dtype) = req_id_dt(&format!("{p}.mixer.out_proj.weight"))?;
+
+            let gate_name = format!("{p}.mlp.gate_proj.weight");
+            let mlp = if let Some(gate_info) = file.tensor_info(&gate_name) {
+                let d_ff = gate_info.shape[0] as u32;
+                max_d_ff = max_d_ff.max(d_ff);
+                let (gate_proj_id, gate_proj_dtype) = req_id_dt(&gate_name)?;
+                let (up_proj_id, up_proj_dtype) = req_id_dt(&format!("{p}.mlp.up_proj.weight"))?;
+                let (down_proj_id, down_proj_dtype) =
+                    req_id_dt(&format!("{p}.mlp.down_proj.weight"))?;
+                Some(PagedMlpSpec {
+                    d_ff,
+                    post_norm_id: req_id(&format!("{p}.mlp.post_norm.weight"))?,
+                    gate_proj_id,
+                    gate_proj_dtype,
+                    up_proj_id,
+                    up_proj_dtype,
+                    down_proj_id,
+                    down_proj_dtype,
+                })
+            } else {
+                None
+            };
+
+            layers.push(PagedLayerSpec {
+                norm_id: req_id(&format!("{p}.norm.weight"))?,
+                in_proj_id,
+                in_proj_dtype,
+                conv1d_w_id: req_id(&format!("{p}.mixer.conv1d.weight"))?,
+                conv1d_b_id: pager.tensor_id(&format!("{p}.mixer.conv1d.bias")),
+                x_proj_id,
+                x_proj_dtype,
+                dt_proj_id,
+                dt_proj_dtype,
+                dt_proj_b_id: pager.tensor_id(&format!("{p}.mixer.dt_proj.bias")),
+                a_log_id: req_id(&format!("{p}.mixer.A_log"))?,
+                d_skip_id: pager.tensor_id(&format!("{p}.mixer.D")),
+                out_proj_id,
+                out_proj_dtype,
+                mlp,
+            });
+        }
+
+        let cuda_cfg = BssmCudaConfig {
+            n_layers: n_layers as u32,
+            d_model: d_model as u32,
+            d_inner: d_inner as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            dt_rank: dt_rank as u32,
+            max_d_ff,
+            vocab_size: vocab_size as u32,
+            use_reversible: u32::from(use_reversible),
+            tied_embeddings: tied_flag,
+            rms_norm_eps: RMS_NORM_EPS,
+        };
+
+        let mut vram_arena_bytes = 0usize;
+        let raw_ctx = unsafe { bssm_cuda_ctx_create_paged(&cuda_cfg, &mut vram_arena_bytes) };
+        let ctx = NonNull::new(raw_ctx)
+            .ok_or_else(|| anyhow!("bssm_cuda_ctx_create_paged failed"))?;
+
+        Ok(Self {
+            ctx,
+            pager,
+            config: cfg.clone(),
+            emb_id,
+            emb_dtype,
+            norm_f_id,
+            lm_head_id,
+            lm_head_dtype,
+            layers,
+            logits_host: vec![0.0f32; vocab_size],
+            vram_arena_bytes,
+            steps_processed: 0,
+        })
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    pub fn vram_arena_bytes(&self) -> usize {
+        self.vram_arena_bytes
+    }
+
+    pub fn pager_stats(&self) -> &PagerStats {
+        self.pager.stats()
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        let rc = unsafe { bssm_cuda_ctx_reset(self.ctx.as_ptr()) };
+        ensure!(rc == 0, "bssm_cuda_ctx_reset failed (code {rc})");
+        self.steps_processed = 0;
+        Ok(())
+    }
+
+    fn dev_ptr(&self, id: usize) -> Result<*const c_void> {
+        self.pager
+            .vram_device_ptr(id)
+            .ok_or_else(|| anyhow!("paged tensor {id} not resident in VRAM"))
+    }
+
+    /// Execute one token under strict 3-tier `WeightPager` VRAM/RAM budgets.
+    pub fn forward_token(&mut self, token_id: u32) -> Result<&[f32]> {
+        ensure!(
+            token_id < self.config.vocab_size,
+            "token_id {token_id} out of range (vocab_size={})",
+            self.config.vocab_size
+        );
+
+        // 1. Embedding lookup
+        self.pager.fetch_to_vram(self.emb_id)?;
+        let emb_ptr = self.dev_ptr(self.emb_id)?;
+        let rc = unsafe {
+            bssm_cuda_embed_step_dev(self.ctx.as_ptr(), token_id, emb_ptr, self.emb_dtype)
+        };
+        ensure!(rc == 0, "bssm_cuda_embed_step_dev failed (code {rc})");
+
+        // 2. Stream each layer into Tier 0 VRAM (temporarily pinned during active kernel launch)
+        for layer_idx in 0..self.layers.len() {
+            let ids = self.layers[layer_idx].all_ids();
+            for &id in &ids {
+                self.pager.pin(id)?;
+            }
+            let stage_res: Result<()> = (|| {
+                for &id in &ids {
+                    self.pager.fetch_to_vram(id)?;
+                }
+                let spec = &self.layers[layer_idx];
+                let mut dev = BssmCudaLayerWeightsDev {
+                    norm_w: self.dev_ptr(spec.norm_id)? as *const f32,
+                    in_proj_w: self.dev_ptr(spec.in_proj_id)?,
+                    in_proj_dtype: spec.in_proj_dtype,
+                    conv1d_w: self.dev_ptr(spec.conv1d_w_id)? as *const f32,
+                    conv1d_b: match spec.conv1d_b_id {
+                        Some(id) => self.dev_ptr(id)? as *const f32,
+                        None => std::ptr::null(),
+                    },
+                    x_proj_w: self.dev_ptr(spec.x_proj_id)?,
+                    x_proj_dtype: spec.x_proj_dtype,
+                    dt_proj_w: self.dev_ptr(spec.dt_proj_id)?,
+                    dt_proj_dtype: spec.dt_proj_dtype,
+                    dt_proj_b: match spec.dt_proj_b_id {
+                        Some(id) => self.dev_ptr(id)? as *const f32,
+                        None => std::ptr::null(),
+                    },
+                    a_log: self.dev_ptr(spec.a_log_id)? as *const f32,
+                    d_skip: match spec.d_skip_id {
+                        Some(id) => self.dev_ptr(id)? as *const f32,
+                        None => std::ptr::null(),
+                    },
+                    out_proj_w: self.dev_ptr(spec.out_proj_id)?,
+                    out_proj_dtype: spec.out_proj_dtype,
+                    d_ff: 0,
+                    post_norm_w: std::ptr::null(),
+                    gate_proj_w: std::ptr::null(),
+                    gate_proj_dtype: 0,
+                    up_proj_w: std::ptr::null(),
+                    up_proj_dtype: 0,
+                    down_proj_w: std::ptr::null(),
+                    down_proj_dtype: 0,
+                };
+                if let Some(m) = &spec.mlp {
+                    dev.d_ff = m.d_ff;
+                    dev.post_norm_w = self.dev_ptr(m.post_norm_id)? as *const f32;
+                    dev.gate_proj_w = self.dev_ptr(m.gate_proj_id)?;
+                    dev.gate_proj_dtype = m.gate_proj_dtype;
+                    dev.up_proj_w = self.dev_ptr(m.up_proj_id)?;
+                    dev.up_proj_dtype = m.up_proj_dtype;
+                    dev.down_proj_w = self.dev_ptr(m.down_proj_id)?;
+                    dev.down_proj_dtype = m.down_proj_dtype;
+                }
+                let rc = unsafe {
+                    bssm_cuda_layer_step_dev(self.ctx.as_ptr(), layer_idx as u32, &dev)
+                };
+                ensure!(rc == 0, "bssm_cuda_layer_step_dev failed at layer {layer_idx} (code {rc})");
+                Ok(())
+            })();
+            for &id in &ids {
+                self.pager.unpin(id);
+            }
+            stage_res?;
+        }
+
+        // 3. Final RMSNorm + LM head
+        self.pager.pin(self.norm_f_id)?;
+        self.pager.pin(self.lm_head_id)?;
+        let head_res: Result<()> = (|| {
+            self.pager.fetch_to_vram(self.norm_f_id)?;
+            self.pager.fetch_to_vram(self.lm_head_id)?;
+            let norm_f_ptr = self.dev_ptr(self.norm_f_id)? as *const f32;
+            let lm_head_ptr = self.dev_ptr(self.lm_head_id)?;
+            let rc = unsafe {
+                bssm_cuda_head_step_dev(
+                    self.ctx.as_ptr(),
+                    norm_f_ptr,
+                    lm_head_ptr,
+                    self.lm_head_dtype,
+                    self.logits_host.as_mut_ptr(),
+                )
+            };
+            ensure!(rc == 0, "bssm_cuda_head_step_dev failed (code {rc})");
+            Ok(())
+        })();
+        self.pager.unpin(self.norm_f_id);
+        self.pager.unpin(self.lm_head_id);
+        head_res?;
+
+        self.steps_processed += 1;
+        Ok(&self.logits_host)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,19 +1012,23 @@ mod tests {
         out
     }
 
-    fn build_test_model(arch: ModelArch) -> NamedTempFile {
+    fn build_test_model(arch: ModelArch, with_mlp: bool) -> NamedTempFile {
         let d_model = 64usize;
         let expand = 2usize;
         let d_inner = d_model * expand;
         let d_state = 16usize;
         let d_conv = 4usize;
         let dt_rank = 32usize;
+        let d_ff = 128usize;
         let vocab_size = 128usize;
         let n_layers = 2usize;
 
         let mut flags = FLAG_TIED_EMBEDDINGS;
         if arch == ModelArch::ReversibleMamba2 {
             flags |= FLAG_REVERSIBLE_COUPLING;
+        }
+        if with_mlp {
+            flags |= crate::format::FLAG_HAS_MLP;
         }
         let cfg = ModelConfig {
             arch,
@@ -611,6 +1107,24 @@ mod tests {
                 vec![d_model as u64, d_inner as u64],
                 det_f32_bytes(d_model * d_inner, s + 0.9),
             ));
+            if with_mlp {
+                owned.push((format!("{p}.mlp.post_norm.weight"), vec![d_model as u64], ones(d_model)));
+                owned.push((
+                    format!("{p}.mlp.gate_proj.weight"),
+                    vec![d_ff as u64, d_model as u64],
+                    det_f32_bytes(d_ff * d_model, s + 1.1),
+                ));
+                owned.push((
+                    format!("{p}.mlp.up_proj.weight"),
+                    vec![d_ff as u64, d_model as u64],
+                    det_f32_bytes(d_ff * d_model, s + 1.2),
+                ));
+                owned.push((
+                    format!("{p}.mlp.down_proj.weight"),
+                    vec![d_model as u64, d_ff as u64],
+                    det_f32_bytes(d_model * d_ff, s + 1.3),
+                ));
+            }
         }
 
         let tmp = NamedTempFile::new().unwrap();
@@ -669,7 +1183,7 @@ mod tests {
         assert!(info.total_vram_bytes > 0);
 
         // 1. Standard Mamba2 in F32, Q8_0, and Q4_0
-        let f32_m2 = build_test_model(ModelArch::Mamba2);
+        let f32_m2 = build_test_model(ModelArch::Mamba2, false);
         let q8_m2 = NamedTempFile::new().unwrap();
         let q4_m2 = NamedTempFile::new().unwrap();
         quantize_bssm_file(f32_m2.path(), q8_m2.path(), DType::Q8_0).unwrap();
@@ -679,11 +1193,45 @@ mod tests {
         assert_cpu_cuda_parity(q8_m2.path(), 1e-4);
         assert_cpu_cuda_parity(q4_m2.path(), 1e-4);
 
-        // 2. ReversibleMamba2 in Q4_0
-        let f32_rev = build_test_model(ModelArch::ReversibleMamba2);
-        let q4_rev = NamedTempFile::new().unwrap();
-        quantize_bssm_file(f32_rev.path(), q4_rev.path(), DType::Q4_0).unwrap();
-        assert_cpu_cuda_parity(q4_rev.path(), 1e-4);
+        // 2. ReversibleMamba2 + MOHAWK SwiGLU MLP (`FLAG_HAS_MLP`) in Q4_0
+        let f32_rev_mlp = build_test_model(ModelArch::ReversibleMamba2, true);
+        let q4_rev_mlp = NamedTempFile::new().unwrap();
+        quantize_bssm_file(f32_rev_mlp.path(), q4_rev_mlp.path(), DType::Q4_0).unwrap();
+        assert_cpu_cuda_parity(q4_rev_mlp.path(), 1e-4);
+
+        // 3. Paged CUDA execution (`CudaPagedMambaModel`) under strict VRAM budget forcing LRU evictions
+        {
+            let f_cpu = BssmFile::open(q4_rev_mlp.path(), true).unwrap();
+            let f_gpu = BssmFile::open(q4_rev_mlp.path(), false).unwrap();
+            let total_bytes: usize = f_gpu.tensors().iter().map(|t| t.byte_len as usize).sum();
+            let tight_vram = (total_bytes * 65) / 100; // Strictly smaller than the full model!
+            let mut cpu = MambaModel::from_bssm(f_cpu).unwrap();
+            let mut paged = CudaPagedMambaModel::from_bssm_paged(
+                &f_gpu,
+                PagerConfig {
+                    vram_budget_bytes: tight_vram,
+                    ram_budget_bytes: total_bytes,
+                    prefetch_depth: 1,
+                },
+            )
+            .unwrap();
+
+            for &tok in &[3u32, 17, 5, 42] {
+                let l_cpu = cpu.forward_token(tok).unwrap().to_vec();
+                let l_paged = paged.forward_token(tok).unwrap().to_vec();
+                let max_diff = l_cpu
+                    .iter()
+                    .zip(l_paged.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_diff < 1e-4, "CPU vs Paged CUDA mismatch: {max_diff}");
+                assert!(paged.pager_stats().vram_used_bytes <= tight_vram);
+            }
+            assert!(
+                paged.pager_stats().vram_evictions > 0,
+                "Expected real VRAM LRU evictions under tight budget"
+            );
+        }
 
         // 3. Pinned host memory + async H2D/D2H roundtrip (Phase 4 primitives)
         let mut pinned_src = CudaPinnedBuffer::alloc(4096).unwrap();

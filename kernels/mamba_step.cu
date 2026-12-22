@@ -301,6 +301,18 @@ __global__ void kernel_residual_or_reversible(
     }
 }
 
+/* Fused SwiGLU activation: out[i] = silu(gate[i]) * up[i] */
+__global__ void kernel_silu_mul(
+    float* __restrict__ out,
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    uint32_t n
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = silu_dev(gate[i]) * up[i];
+}
+
 struct DeviceLayer {
     float* norm_w = nullptr;
     uint8_t* in_proj_w = nullptr;
@@ -316,6 +328,15 @@ struct DeviceLayer {
     float* d_skip = nullptr;
     uint8_t* out_proj_w = nullptr;
     uint32_t out_proj_dtype = 0;
+
+    uint32_t d_ff = 0;
+    float* post_norm_w = nullptr;
+    uint8_t* gate_proj_w = nullptr;
+    uint32_t gate_proj_dtype = 0;
+    uint8_t* up_proj_w = nullptr;
+    uint32_t up_proj_dtype = 0;
+    uint8_t* down_proj_w = nullptr;
+    uint32_t down_proj_dtype = 0;
 };
 
 template <typename T>
@@ -397,8 +418,156 @@ struct BssmCudaContext {
     float* d_dt_raw = nullptr;
     float* d_ssm_y = nullptr;
     float* d_layer_out = nullptr;
+    float* d_mlp_gate = nullptr;
+    float* d_mlp_up = nullptr;
+    float* d_mlp_act = nullptr;
     float* d_logits = nullptr;
 };
+
+namespace {
+
+bool alloc_arena_and_scratch(BssmCudaContext* ctx, size_t* out_vram_arena_bytes) {
+    const BssmCudaConfig* cfg = &ctx->cfg;
+    ctx->conv_stride = static_cast<size_t>(cfg->d_inner) * (cfg->d_conv - 1);
+    ctx->ssm_stride = static_cast<size_t>(cfg->d_inner) * cfg->d_state;
+    ctx->conv_total_bytes = static_cast<size_t>(cfg->n_layers) * ctx->conv_stride * sizeof(float);
+    ctx->ssm_total_bytes = static_cast<size_t>(cfg->n_layers) * ctx->ssm_stride * sizeof(float);
+
+    bool ok =
+        cudaMalloc(&ctx->conv_states, ctx->conv_total_bytes) == cudaSuccess &&
+        cudaMalloc(&ctx->ssm_states, ctx->ssm_total_bytes) == cudaSuccess &&
+        cudaMalloc(&ctx->d_hidden, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_normed, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_xz, static_cast<size_t>(2 * cfg->d_inner) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_x_act, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_z_act, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_x_dbl, static_cast<size_t>(cfg->dt_rank + 2 * cfg->d_state) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_dt_raw, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_ssm_y, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_layer_out, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&ctx->d_logits, static_cast<size_t>(cfg->vocab_size) * sizeof(float)) == cudaSuccess;
+
+    if (ok && cfg->max_d_ff > 0) {
+        size_t mlp_bytes = static_cast<size_t>(cfg->max_d_ff) * sizeof(float);
+        ok = cudaMalloc(&ctx->d_mlp_gate, mlp_bytes) == cudaSuccess &&
+             cudaMalloc(&ctx->d_mlp_up, mlp_bytes) == cudaSuccess &&
+             cudaMalloc(&ctx->d_mlp_act, mlp_bytes) == cudaSuccess;
+    }
+
+    if (ok && out_vram_arena_bytes) {
+        *out_vram_arena_bytes = ctx->conv_total_bytes + ctx->ssm_total_bytes;
+    }
+    return ok;
+}
+
+void launch_layer_kernels(
+    BssmCudaContext* ctx,
+    uint32_t layer_idx,
+    const BssmCudaLayerWeightsDev& L
+) {
+    const BssmCudaConfig& c = ctx->cfg;
+    cudaStream_t st = ctx->stream;
+
+    uint32_t blk_dmodel = (c.d_model + 255u) / 256u;
+    uint32_t blk_dinner = (c.d_inner + 255u) / 256u;
+    uint32_t norm_threads = (c.d_model >= 256u) ? 256u : ((c.d_model + 31u) & ~31u);
+    if (norm_threads < 32u) norm_threads = 32u;
+
+    float* conv_st = ctx->conv_states + static_cast<size_t>(layer_idx) * ctx->conv_stride;
+    float* ssm_st = ctx->ssm_states + static_cast<size_t>(layer_idx) * ctx->ssm_stride;
+
+    kernel_rmsnorm<<<1, norm_threads, 0, st>>>(
+        ctx->d_normed, ctx->d_hidden, L.norm_w, c.d_model, c.rms_norm_eps
+    );
+
+    launch_matvec(
+        st, ctx->d_xz, reinterpret_cast<const uint8_t*>(L.in_proj_w), L.in_proj_dtype,
+        ctx->d_normed, nullptr, 2 * c.d_inner, c.d_model
+    );
+
+    kernel_conv1d_silu_xz<<<blk_dinner, 256, 0, st>>>(
+        ctx->d_x_act, ctx->d_z_act, conv_st, ctx->d_xz, L.conv1d_w, L.conv1d_b, c.d_inner, c.d_conv
+    );
+
+    launch_matvec(
+        st, ctx->d_x_dbl, reinterpret_cast<const uint8_t*>(L.x_proj_w), L.x_proj_dtype,
+        ctx->d_x_act, nullptr, c.dt_rank + 2 * c.d_state, c.d_inner
+    );
+
+    launch_matvec(
+        st, ctx->d_dt_raw, reinterpret_cast<const uint8_t*>(L.dt_proj_w), L.dt_proj_dtype,
+        ctx->d_x_dbl, L.dt_proj_b, c.d_inner, c.dt_rank
+    );
+
+    kernel_mamba_scan_gate<<<blk_dinner, 256, 0, st>>>(
+        ctx->d_ssm_y, ssm_st, ctx->d_x_act, ctx->d_dt_raw, L.a_log, ctx->d_x_dbl,
+        L.d_skip, ctx->d_z_act, c.d_inner, c.d_state, c.dt_rank
+    );
+
+    launch_matvec(
+        st, ctx->d_layer_out, reinterpret_cast<const uint8_t*>(L.out_proj_w), L.out_proj_dtype,
+        ctx->d_ssm_y, nullptr, c.d_model, c.d_inner
+    );
+
+    kernel_residual_or_reversible<<<blk_dmodel, 256, 0, st>>>(
+        ctx->d_hidden, ctx->d_layer_out, c.d_model, c.use_reversible
+    );
+
+    /* Optional MOHAWK preserved SwiGLU MLP block (stateless, O(1) memory) */
+    if (L.d_ff > 0 && L.post_norm_w && L.gate_proj_w && L.up_proj_w && L.down_proj_w) {
+        uint32_t blk_dff = (L.d_ff + 255u) / 256u;
+        kernel_rmsnorm<<<1, norm_threads, 0, st>>>(
+            ctx->d_normed, ctx->d_hidden, L.post_norm_w, c.d_model, c.rms_norm_eps
+        );
+        launch_matvec(
+            st, ctx->d_mlp_gate, reinterpret_cast<const uint8_t*>(L.gate_proj_w), L.gate_proj_dtype,
+            ctx->d_normed, nullptr, L.d_ff, c.d_model
+        );
+        launch_matvec(
+            st, ctx->d_mlp_up, reinterpret_cast<const uint8_t*>(L.up_proj_w), L.up_proj_dtype,
+            ctx->d_normed, nullptr, L.d_ff, c.d_model
+        );
+        kernel_silu_mul<<<blk_dff, 256, 0, st>>>(
+            ctx->d_mlp_act, ctx->d_mlp_gate, ctx->d_mlp_up, L.d_ff
+        );
+        launch_matvec(
+            st, ctx->d_layer_out, reinterpret_cast<const uint8_t*>(L.down_proj_w), L.down_proj_dtype,
+            ctx->d_mlp_act, nullptr, c.d_model, L.d_ff
+        );
+        kernel_residual_or_reversible<<<blk_dmodel, 256, 0, st>>>(
+            ctx->d_hidden, ctx->d_layer_out, c.d_model, 0
+        );
+    }
+}
+
+BssmCudaLayerWeightsDev to_dev_view(const DeviceLayer& L) {
+    BssmCudaLayerWeightsDev v{};
+    v.norm_w = L.norm_w;
+    v.in_proj_w = L.in_proj_w;
+    v.in_proj_dtype = L.in_proj_dtype;
+    v.conv1d_w = L.conv1d_w;
+    v.conv1d_b = L.conv1d_b;
+    v.x_proj_w = L.x_proj_w;
+    v.x_proj_dtype = L.x_proj_dtype;
+    v.dt_proj_w = L.dt_proj_w;
+    v.dt_proj_dtype = L.dt_proj_dtype;
+    v.dt_proj_b = L.dt_proj_b;
+    v.a_log = L.a_log;
+    v.d_skip = L.d_skip;
+    v.out_proj_w = L.out_proj_w;
+    v.out_proj_dtype = L.out_proj_dtype;
+    v.d_ff = L.d_ff;
+    v.post_norm_w = L.post_norm_w;
+    v.gate_proj_w = L.gate_proj_w;
+    v.gate_proj_dtype = L.gate_proj_dtype;
+    v.up_proj_w = L.up_proj_w;
+    v.up_proj_dtype = L.up_proj_dtype;
+    v.down_proj_w = L.down_proj_w;
+    v.down_proj_dtype = L.down_proj_dtype;
+    return v;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -450,6 +619,10 @@ void bssm_cuda_ctx_destroy(BssmCudaContext* ctx) {
             cudaFree(ctx->layers[i].a_log);
             cudaFree(ctx->layers[i].d_skip);
             cudaFree(ctx->layers[i].out_proj_w);
+            cudaFree(ctx->layers[i].post_norm_w);
+            cudaFree(ctx->layers[i].gate_proj_w);
+            cudaFree(ctx->layers[i].up_proj_w);
+            cudaFree(ctx->layers[i].down_proj_w);
         }
         delete[] ctx->layers;
     }
@@ -469,6 +642,9 @@ void bssm_cuda_ctx_destroy(BssmCudaContext* ctx) {
     cudaFree(ctx->d_dt_raw);
     cudaFree(ctx->d_ssm_y);
     cudaFree(ctx->d_layer_out);
+    cudaFree(ctx->d_mlp_gate);
+    cudaFree(ctx->d_mlp_up);
+    cudaFree(ctx->d_mlp_act);
     cudaFree(ctx->d_logits);
     delete ctx;
 }
@@ -525,6 +701,10 @@ BssmCudaContext* bssm_cuda_ctx_create(
         d.x_proj_dtype = h.x_proj_dtype;
         d.dt_proj_dtype = h.dt_proj_dtype;
         d.out_proj_dtype = h.out_proj_dtype;
+        d.d_ff = h.d_ff;
+        d.gate_proj_dtype = h.gate_proj_dtype;
+        d.up_proj_dtype = h.up_proj_dtype;
+        d.down_proj_dtype = h.down_proj_dtype;
 
         bool ok =
             upload_buf(&d.norm_w, h.norm_w, static_cast<size_t>(cfg->d_model) * sizeof(float), &vram_weights) &&
@@ -538,39 +718,42 @@ BssmCudaContext* bssm_cuda_ctx_create(
             upload_buf(&d.d_skip, h.d_skip, h.d_skip ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
             upload_buf(&d.out_proj_w, h.out_proj_w, h.out_proj_bytes, &vram_weights);
 
+        if (ok && h.d_ff > 0) {
+            ok = upload_buf(&d.post_norm_w, h.post_norm_w, static_cast<size_t>(cfg->d_model) * sizeof(float), &vram_weights) &&
+                 upload_buf(&d.gate_proj_w, h.gate_proj_w, h.gate_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.up_proj_w, h.up_proj_w, h.up_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.down_proj_w, h.down_proj_w, h.down_proj_bytes, &vram_weights);
+        }
+
         if (!ok) {
             bssm_cuda_ctx_destroy(ctx);
             return nullptr;
         }
     }
 
-    /* Allocate O(1) recurrent state arena in VRAM */
-    ctx->conv_stride = static_cast<size_t>(cfg->d_inner) * (cfg->d_conv - 1);
-    ctx->ssm_stride = static_cast<size_t>(cfg->d_inner) * cfg->d_state;
-    ctx->conv_total_bytes = static_cast<size_t>(cfg->n_layers) * ctx->conv_stride * sizeof(float);
-    ctx->ssm_total_bytes = static_cast<size_t>(cfg->n_layers) * ctx->ssm_stride * sizeof(float);
-
-    bool arena_ok =
-        cudaMalloc(&ctx->conv_states, ctx->conv_total_bytes) == cudaSuccess &&
-        cudaMalloc(&ctx->ssm_states, ctx->ssm_total_bytes) == cudaSuccess &&
-        cudaMalloc(&ctx->d_hidden, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_normed, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_xz, static_cast<size_t>(2 * cfg->d_inner) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_x_act, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_z_act, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_x_dbl, static_cast<size_t>(cfg->dt_rank + 2 * cfg->d_state) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_dt_raw, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_ssm_y, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_layer_out, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_logits, static_cast<size_t>(cfg->vocab_size) * sizeof(float)) == cudaSuccess;
-
-    if (!arena_ok || bssm_cuda_ctx_reset(ctx) != 0) {
+    if (!alloc_arena_and_scratch(ctx, out_vram_arena_bytes) || bssm_cuda_ctx_reset(ctx) != 0) {
         bssm_cuda_ctx_destroy(ctx);
         return nullptr;
     }
 
     if (out_vram_weights_bytes) *out_vram_weights_bytes = vram_weights;
-    if (out_vram_arena_bytes) *out_vram_arena_bytes = ctx->conv_total_bytes + ctx->ssm_total_bytes;
+    return ctx;
+}
+
+BssmCudaContext* bssm_cuda_ctx_create_paged(
+    const BssmCudaConfig* cfg,
+    size_t* out_vram_arena_bytes
+) {
+    if (!cfg) return nullptr;
+    BssmCudaContext* ctx = new BssmCudaContext();
+    ctx->cfg = *cfg;
+
+    if (cudaStreamCreate(&ctx->stream) != cudaSuccess ||
+        !alloc_arena_and_scratch(ctx, out_vram_arena_bytes) ||
+        bssm_cuda_ctx_reset(ctx) != 0) {
+        bssm_cuda_ctx_destroy(ctx);
+        return nullptr;
+    }
     return ctx;
 }
 
@@ -587,12 +770,11 @@ int bssm_cuda_forward_token(
     uint32_t token_id,
     float* out_logits_host
 ) {
-    if (!ctx || !out_logits_host || token_id >= ctx->cfg.vocab_size) return -1;
+    if (!ctx || !ctx->layers || !out_logits_host || token_id >= ctx->cfg.vocab_size) return -1;
     const BssmCudaConfig& c = ctx->cfg;
     cudaStream_t st = ctx->stream;
 
     uint32_t blk_dmodel = (c.d_model + 255u) / 256u;
-    uint32_t blk_dinner = (c.d_inner + 255u) / 256u;
     uint32_t norm_threads = (c.d_model >= 256u) ? 256u : ((c.d_model + 31u) & ~31u);
     if (norm_threads < 32u) norm_threads = 32u;
 
@@ -601,44 +783,10 @@ int bssm_cuda_forward_token(
         ctx->d_hidden, ctx->emb_w, ctx->emb_dtype, token_id, c.d_model
     );
 
-    /* 2. All SSM / Reversible-SSM layers on a single CUDA stream (zero host sync!) */
+    /* 2. All SSM / Reversible-SSM (+ optional SwiGLU MLP) layers on one CUDA stream */
     for (uint32_t i = 0; i < c.n_layers; ++i) {
-        const DeviceLayer& L = ctx->layers[i];
-        float* conv_st = ctx->conv_states + static_cast<size_t>(i) * ctx->conv_stride;
-        float* ssm_st = ctx->ssm_states + static_cast<size_t>(i) * ctx->ssm_stride;
-
-        kernel_rmsnorm<<<1, norm_threads, 0, st>>>(
-            ctx->d_normed, ctx->d_hidden, L.norm_w, c.d_model, c.rms_norm_eps
-        );
-
-        launch_matvec(
-            st, ctx->d_xz, L.in_proj_w, L.in_proj_dtype, ctx->d_normed, nullptr, 2 * c.d_inner, c.d_model
-        );
-
-        kernel_conv1d_silu_xz<<<blk_dinner, 256, 0, st>>>(
-            ctx->d_x_act, ctx->d_z_act, conv_st, ctx->d_xz, L.conv1d_w, L.conv1d_b, c.d_inner, c.d_conv
-        );
-
-        launch_matvec(
-            st, ctx->d_x_dbl, L.x_proj_w, L.x_proj_dtype, ctx->d_x_act, nullptr, c.dt_rank + 2 * c.d_state, c.d_inner
-        );
-
-        launch_matvec(
-            st, ctx->d_dt_raw, L.dt_proj_w, L.dt_proj_dtype, ctx->d_x_dbl, L.dt_proj_b, c.d_inner, c.dt_rank
-        );
-
-        kernel_mamba_scan_gate<<<blk_dinner, 256, 0, st>>>(
-            ctx->d_ssm_y, ssm_st, ctx->d_x_act, ctx->d_dt_raw, L.a_log, ctx->d_x_dbl,
-            L.d_skip, ctx->d_z_act, c.d_inner, c.d_state, c.dt_rank
-        );
-
-        launch_matvec(
-            st, ctx->d_layer_out, L.out_proj_w, L.out_proj_dtype, ctx->d_ssm_y, nullptr, c.d_model, c.d_inner
-        );
-
-        kernel_residual_or_reversible<<<blk_dmodel, 256, 0, st>>>(
-            ctx->d_hidden, ctx->d_layer_out, c.d_model, c.use_reversible
-        );
+        BssmCudaLayerWeightsDev view = to_dev_view(ctx->layers[i]);
+        launch_layer_kernels(ctx, i, view);
     }
 
     /* 3. Final RMSNorm + LM Head */
@@ -664,6 +812,64 @@ int bssm_cuda_forward_token(
         return -3;
     }
     return 0;
+}
+
+int bssm_cuda_embed_step_dev(
+    BssmCudaContext* ctx,
+    uint32_t token_id,
+    const void* emb_dev_ptr,
+    uint32_t emb_dtype
+) {
+    if (!ctx || !emb_dev_ptr || token_id >= ctx->cfg.vocab_size) return -1;
+    uint32_t blk_dmodel = (ctx->cfg.d_model + 255u) / 256u;
+    kernel_embed_lookup<<<blk_dmodel, 256, 0, ctx->stream>>>(
+        ctx->d_hidden, reinterpret_cast<const uint8_t*>(emb_dev_ptr), emb_dtype, token_id, ctx->cfg.d_model
+    );
+    return (cudaStreamSynchronize(ctx->stream) == cudaSuccess) ? 0 : -2;
+}
+
+int bssm_cuda_layer_step_dev(
+    BssmCudaContext* ctx,
+    uint32_t layer_idx,
+    const BssmCudaLayerWeightsDev* layer_dev
+) {
+    if (!ctx || !layer_dev || layer_idx >= ctx->cfg.n_layers) return -1;
+    launch_layer_kernels(ctx, layer_idx, *layer_dev);
+    /* Sync before returning so WeightPager may safely evict/free buffers on the next layer */
+    return (cudaStreamSynchronize(ctx->stream) == cudaSuccess) ? 0 : -2;
+}
+
+int bssm_cuda_head_step_dev(
+    BssmCudaContext* ctx,
+    const float* norm_f_dev_ptr,
+    const void* lm_head_dev_ptr,
+    uint32_t lm_head_dtype,
+    float* out_logits_host
+) {
+    if (!ctx || !norm_f_dev_ptr || !lm_head_dev_ptr || !out_logits_host) return -1;
+    const BssmCudaConfig& c = ctx->cfg;
+    cudaStream_t st = ctx->stream;
+
+    uint32_t norm_threads = (c.d_model >= 256u) ? 256u : ((c.d_model + 31u) & ~31u);
+    if (norm_threads < 32u) norm_threads = 32u;
+
+    kernel_rmsnorm<<<1, norm_threads, 0, st>>>(
+        ctx->d_normed, ctx->d_hidden, norm_f_dev_ptr, c.d_model, c.rms_norm_eps
+    );
+    launch_matvec(
+        st, ctx->d_logits, reinterpret_cast<const uint8_t*>(lm_head_dev_ptr), lm_head_dtype,
+        ctx->d_normed, nullptr, c.vocab_size, c.d_model
+    );
+    if (cudaMemcpyAsync(
+            out_logits_host,
+            ctx->d_logits,
+            static_cast<size_t>(c.vocab_size) * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            st
+        ) != cudaSuccess) {
+        return -2;
+    }
+    return (cudaStreamSynchronize(st) == cudaSuccess) ? 0 : -3;
 }
 
 /* --- Phase 4 Pager CUDA Memory Primitives --- */

@@ -104,6 +104,12 @@ enum Command {
         /// Execution backend (`cpu` SIMD or `cuda` GPU Mega-Kernel).
         #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
         device: DeviceArg,
+        /// Optional strict VRAM budget in MiB (enables 3-tier `WeightPager` on `--device cuda`).
+        #[arg(long)]
+        vram_mib: Option<usize>,
+        /// Host pinned RAM budget in MiB when `--vram-mib` is set.
+        #[arg(long, default_value_t = 2048)]
+        ram_mib: usize,
     },
     /// Benchmark Colibri-style 3-tier paging (VRAM <-> Pinned RAM <-> NVMe mmap) under strict budgets.
     PagerBench {
@@ -146,6 +152,12 @@ enum Command {
         /// Execution backend (`cpu` SIMD or `cuda` GPU Mega-Kernel).
         #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
         device: DeviceArg,
+        /// Optional strict VRAM budget in MiB (enables 3-tier `WeightPager` on `--device cuda`).
+        #[arg(long)]
+        vram_mib: Option<usize>,
+        /// Host pinned RAM budget in MiB when `--vram-mib` is set.
+        #[arg(long, default_value_t = 2048)]
+        ram_mib: usize,
     },
 }
 
@@ -202,6 +214,8 @@ fn main() -> Result<()> {
             model,
             steps,
             device,
+            vram_mib,
+            ram_mib,
         } => {
             let file = BssmFile::open(&model, false)?;
             let mut sampler = Sampler::new(42, SamplingParams::default());
@@ -237,36 +251,72 @@ fn main() -> Result<()> {
                     #[cfg(feature = "cuda")]
                     {
                         let info = bgustssm::cuda_device_info()?;
-                        let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
-                        let arena_before = engine.vram_arena_bytes();
-                        // Warm up CUDA stream
-                        let _ = engine.forward_token(tok)?;
-                        engine.reset()?;
-                        let t0 = Instant::now();
-                        for _ in 0..steps {
-                            let logits = engine.forward_token(tok)?;
-                            tok = sampler.sample(logits)?;
+                        if let Some(v_mib) = vram_mib {
+                            let mut engine = bgustssm::CudaPagedMambaModel::from_bssm_paged(
+                                &file,
+                                PagerConfig {
+                                    vram_budget_bytes: v_mib * 1024 * 1024,
+                                    ram_budget_bytes: ram_mib * 1024 * 1024,
+                                    prefetch_depth: 1,
+                                },
+                            )?;
+                            let arena_before = engine.vram_arena_bytes();
+                            let _ = engine.forward_token(tok)?;
+                            engine.reset()?;
+                            let t0 = Instant::now();
+                            for _ in 0..steps {
+                                let logits = engine.forward_token(tok)?;
+                                tok = sampler.sample(logits)?;
+                            }
+                            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+                            let arena_after = engine.vram_arena_bytes();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "backend": format!("cuda-paged/{} (sm_{}{})", info.name, info.compute_capability.0, info.compute_capability.1),
+                                    "arch": engine.config().arch,
+                                    "quant": engine.config().quant,
+                                    "steps": steps,
+                                    "elapsed_secs": elapsed,
+                                    "tokens_per_sec": steps as f64 / elapsed,
+                                    "pager_stats": engine.pager_stats(),
+                                    "o1_state_arena_bytes_before": arena_before,
+                                    "o1_state_arena_bytes_after": arena_after,
+                                    "state_memory_constant": arena_before == arena_after,
+                                }))?
+                            );
+                        } else {
+                            let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
+                            let arena_before = engine.vram_arena_bytes();
+                            let _ = engine.forward_token(tok)?;
+                            engine.reset()?;
+                            let t0 = Instant::now();
+                            for _ in 0..steps {
+                                let logits = engine.forward_token(tok)?;
+                                tok = sampler.sample(logits)?;
+                            }
+                            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+                            let arena_after = engine.vram_arena_bytes();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "backend": format!("cuda/{} (sm_{}{})", info.name, info.compute_capability.0, info.compute_capability.1),
+                                    "arch": engine.config().arch,
+                                    "quant": engine.config().quant,
+                                    "steps": steps,
+                                    "elapsed_secs": elapsed,
+                                    "tokens_per_sec": steps as f64 / elapsed,
+                                    "vram_weights_bytes": engine.vram_weights_bytes(),
+                                    "o1_state_arena_bytes_before": arena_before,
+                                    "o1_state_arena_bytes_after": arena_after,
+                                    "state_memory_constant": arena_before == arena_after,
+                                }))?
+                            );
                         }
-                        let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
-                        let arena_after = engine.vram_arena_bytes();
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "backend": format!("cuda/{} (sm_{}{})", info.name, info.compute_capability.0, info.compute_capability.1),
-                                "arch": engine.config().arch,
-                                "quant": engine.config().quant,
-                                "steps": steps,
-                                "elapsed_secs": elapsed,
-                                "tokens_per_sec": steps as f64 / elapsed,
-                                "vram_weights_bytes": engine.vram_weights_bytes(),
-                                "o1_state_arena_bytes_before": arena_before,
-                                "o1_state_arena_bytes_after": arena_after,
-                                "state_memory_constant": arena_before == arena_after,
-                            }))?
-                        );
                     }
                     #[cfg(not(feature = "cuda"))]
                     {
+                        let _ = (vram_mib, ram_mib);
                         return Err(anyhow!(
                             "bgustssm was built without CUDA support; rebuild with `--features cuda`"
                         ));
@@ -325,6 +375,8 @@ fn main() -> Result<()> {
             top_p,
             seed,
             device,
+            vram_mib,
+            ram_mib,
         } => {
             let tok = Tokenizer::from_file(&tokenizer)
                 .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tokenizer.display()))?;
@@ -353,17 +405,36 @@ fn main() -> Result<()> {
                     #[cfg(feature = "cuda")]
                     {
                         let info = bgustssm::cuda_device_info()?;
-                        let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
-                        let gen =
-                            run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
-                        (
-                            format!("cuda/{}", info.name),
-                            engine.vram_arena_bytes(),
-                            gen,
-                        )
+                        if let Some(v_mib) = vram_mib {
+                            let mut engine = bgustssm::CudaPagedMambaModel::from_bssm_paged(
+                                &file,
+                                PagerConfig {
+                                    vram_budget_bytes: v_mib * 1024 * 1024,
+                                    ram_budget_bytes: ram_mib * 1024 * 1024,
+                                    prefetch_depth: 1,
+                                },
+                            )?;
+                            let gen =
+                                run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
+                            (
+                                format!("cuda-paged/{}", info.name),
+                                engine.vram_arena_bytes(),
+                                gen,
+                            )
+                        } else {
+                            let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
+                            let gen =
+                                run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
+                            (
+                                format!("cuda/{}", info.name),
+                                engine.vram_arena_bytes(),
+                                gen,
+                            )
+                        }
                     }
                     #[cfg(not(feature = "cuda"))]
                     {
+                        let _ = (vram_mib, ram_mib);
                         return Err(anyhow!(
                             "bgustssm was built without CUDA support; rebuild with `--features cuda`"
                         ));
@@ -400,6 +471,13 @@ impl TokenStepper for MambaModel {
 
 #[cfg(feature = "cuda")]
 impl TokenStepper for bgustssm::CudaMambaModel {
+    fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
+        self.forward_token(token_id)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl TokenStepper for bgustssm::CudaPagedMambaModel<'_> {
     fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
         self.forward_token(token_id)
     }
