@@ -6,6 +6,7 @@ pub mod arena;
 pub mod convert;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod eval;
 pub mod format;
 pub mod kernels;
 pub mod model;
@@ -19,6 +20,11 @@ pub use convert::convert_hf_dir_to_bssm;
 pub use cuda::{
     cuda_device_info, CudaDeviceBuffer, CudaDeviceInfo, CudaMambaModel, CudaPagedMambaModel,
     CudaPinnedBuffer, CudaStream,
+};
+pub use eval::{
+    compare_reports, compute_repetition_ratio, evaluate_assertion, run_eval_suite, Assertion,
+    AssertionOutcome, CaseResult, CategorySummary, EvalCase, EvalComparison, EvalReport,
+    EvalStepper, EvalSuite,
 };
 pub use format::{
     write_bssm_file, BssmFile, BssmStreamWriter, DType, FormatError, ModelArch, ModelConfig,

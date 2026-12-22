@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Result};
 use bgustssm::{
-    convert_hf_dir_to_bssm, quantize_bssm_file, simd_backend_name, BssmFile, DType, MambaModel,
-    ModelArch, PagerConfig, Sampler, SamplingParams, SsmStateArena, WeightPager,
+    compare_reports, convert_hf_dir_to_bssm, quantize_bssm_file, run_eval_suite,
+    simd_backend_name, BssmFile, DType, EvalReport, EvalStepper, EvalSuite, MambaModel, ModelArch,
+    PagerConfig, Sampler, SamplingParams, SsmStateArena, WeightPager,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -158,6 +159,36 @@ enum Command {
         /// Host pinned RAM budget in MiB when `--vram-mib` is set.
         #[arg(long, default_value_t = 2048)]
         ram_mib: usize,
+    },
+    /// Run a declarative Promptfoo-inspired evaluation & benchmark suite against a `.bssm` model.
+    Eval {
+        /// Path to the JSON evaluation suite (see `evals/default_suite.json`).
+        #[arg(long)]
+        suite: PathBuf,
+        /// Path to the `.bssm` model file.
+        #[arg(long)]
+        model: PathBuf,
+        /// Path to Hugging Face `tokenizer.json`.
+        #[arg(long)]
+        tokenizer: PathBuf,
+        /// Execution backend (`cpu` SIMD or `cuda` GPU Mega-Kernel).
+        #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
+        device: DeviceArg,
+        /// Optional strict VRAM budget in MiB (enables 3-tier `WeightPager` on `--device cuda`).
+        #[arg(long)]
+        vram_mib: Option<usize>,
+        /// Host pinned RAM budget in MiB when `--vram-mib` is set.
+        #[arg(long, default_value_t = 2048)]
+        ram_mib: usize,
+        /// Optional output path to write the full JSON evaluation report.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional baseline report JSON to compute score/throughput/regression deltas.
+        #[arg(long)]
+        compare: Option<PathBuf>,
+        /// CI gate: exit with non-zero status if `pass_rate < min_pass_rate` (0.0..=1.0).
+        #[arg(long, default_value_t = 0.0)]
+        min_pass_rate: f64,
     },
 }
 
@@ -455,35 +486,97 @@ fn main() -> Result<()> {
                 arena_bytes
             );
         }
+        Command::Eval {
+            suite,
+            model,
+            tokenizer,
+            device,
+            vram_mib,
+            ram_mib,
+            out,
+            compare,
+            min_pass_rate,
+        } => {
+            let eval_suite = EvalSuite::from_file(&suite)?;
+            let file = BssmFile::open(&model, false)?;
+            let tok = Tokenizer::from_file(&tokenizer)
+                .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tokenizer.display()))?;
+
+            let report = match device {
+                DeviceArg::Cpu => {
+                    let mut engine = MambaModel::from_bssm(file)?;
+                    let backend = format!("cpu/{}", simd_backend_name());
+                    run_eval_suite(&eval_suite, &model, &backend, &tok, &mut engine)?
+                }
+                DeviceArg::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        let info = bgustssm::cuda_device_info()?;
+                        if let Some(v_mib) = vram_mib {
+                            let mut engine = bgustssm::CudaPagedMambaModel::from_bssm_paged(
+                                &file,
+                                PagerConfig {
+                                    vram_budget_bytes: v_mib * 1024 * 1024,
+                                    ram_budget_bytes: ram_mib * 1024 * 1024,
+                                    prefetch_depth: 1,
+                                },
+                            )?;
+                            let backend = format!("cuda-paged/{} ({v_mib}MiB)", info.name);
+                            run_eval_suite(&eval_suite, &model, &backend, &tok, &mut engine)?
+                        } else {
+                            let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
+                            let backend = format!("cuda/{}", info.name);
+                            run_eval_suite(&eval_suite, &model, &backend, &tok, &mut engine)?
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        let _ = (vram_mib, ram_mib);
+                        return Err(anyhow!(
+                            "bgustssm was built without CUDA support; rebuild with `--features cuda`"
+                        ));
+                    }
+                }
+            };
+
+            if let Some(out_path) = &out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(out_path, serde_json::to_string_pretty(&report)?)?;
+            }
+
+            let comparison = if let Some(base_path) = &compare {
+                let raw = std::fs::read_to_string(base_path)?;
+                let baseline: EvalReport = serde_json::from_str(&raw)?;
+                Some(compare_reports(&baseline, &report))
+            } else {
+                None
+            };
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "report": report,
+                    "comparison": comparison,
+                }))?
+            );
+
+            if report.pass_rate + 1e-9 < min_pass_rate {
+                return Err(anyhow!(
+                    "eval CI gate failed: pass_rate {:.1}% < min_pass_rate {:.1}%",
+                    report.pass_rate * 100.0,
+                    min_pass_rate * 100.0
+                ));
+            }
+        }
     }
     Ok(())
 }
 
-trait TokenStepper {
-    fn step_token(&mut self, token_id: u32) -> Result<&[f32]>;
-}
-
-impl TokenStepper for MambaModel {
-    fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
-        self.forward_token(token_id)
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl TokenStepper for bgustssm::CudaMambaModel {
-    fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
-        self.forward_token(token_id)
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl TokenStepper for bgustssm::CudaPagedMambaModel<'_> {
-    fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
-        self.forward_token(token_id)
-    }
-}
-
-fn run_generation<E: TokenStepper>(
+fn run_generation<E: EvalStepper>(
     prompt_ids: &[u32],
     max_tokens: usize,
     sampler: &mut Sampler,
