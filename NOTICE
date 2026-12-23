@@ -1,0 +1,51 @@
+bgustssm — Minimalist 100% Rust + C11/SIMD + CUDA inference engine for Mamba-2,
+Hybrid SSM, and Reversible models with constant O(1) state memory.
+
+Copyright (c) 2026 Benito August (B-GUST, https://bgustops.com)
+
+This product includes software and/or design references developed by third parties.
+The following attribution notices are provided for informational purposes only and
+do not modify the Apache-2.0 license under which bgustssm is distributed.
+
+Project / copyright owner
+-------------------------
+bgustssm
+  Copyright (c) 2026 Benito August (B-GUST, https://bgustops.com)
+  Licensed under Apache-2.0 (see LICENSE)
+
+Third-party references and design inspirations
+----------------------------------------------
+1. ik_llama.cpp (https://github.com/ikawrakow/ik_llama.cpp) — MIT
+   Reference for IQ4_XS/IQ4_KS quantization, SIMD AVX-512 kernels, and benchmark baseline.
+   No code copied; used as reference only.
+
+2. Colibri (https://github.com/JustVugg/colibri) — Apache-2.0
+   Architectural inspiration: 3-tier paging (VRAM / RAM / NVMe mmap), Int4 cache-friendly
+   layout, minimalist C core. bgustssm's WeightPager is inspired by Colibri's design.
+
+3. MOHAWK (arXiv:2408.10189, goombalab/MOHAWK) — Apache-2.0
+   Progressive 3-stage distillation recipe (Matrix -> Hidden State -> End-to-End KL)
+   used for Mamba-2 distillation.
+
+4. MambaInLlama (https://github.com/jxiw/MambaInLlama) — Apache-2.0
+   Transfer recipe (Q,K,V) -> (C,B,X) and hybrid distillation (Phase 3).
+
+5. state-spaces/mamba (https://github.com/state-spaces/mamba) — Apache-2.0 / BSD-like
+   Mathematical reference for Mamba-1/Mamba-2 (S6/SSD) and pretrained weights used for
+   validation. No endorsement implied.
+
+6. tokenizers (https://github.com/huggingface/tokenizers) — Apache-2.0
+   BPE tokenization used by the bgustssm CLI and eval harness.
+
+Rust crates (dependency tree, MIT / Apache-2.0 dual-licensed unless noted):
+  - memmap2 — zero-copy mmap of the .bssm container
+  - cc — compilation of C11/CUDA kernels in build.rs
+  - crc32fast — CRC32 integrity verification of .bssm header and tensors
+  - tokenizers — BPE tokenization (Apache-2.0)
+  - anyhow, clap, serde, serde_json, thiserror, tracing — application/runtime crates
+  - tempfile — dev-dependency for the test suite
+
+Each third-party component retains its own license and copyright as stated above.
+bgustssm does not include source code copied from ik_llama.cpp, Colibri, MOHAWK,
+MambaInLlama, state-spaces/mamba, or tokenizers; it is inspired by and references
+their designs and recipes.

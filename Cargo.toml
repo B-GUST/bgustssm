@@ -3,7 +3,7 @@ name = "bgustssm"
 version = "0.1.0"
 edition = "2021"
 description = "Minimalist C11/CUDA + Rust inference engine for Mamba-2, Hybrid SSM, and Reversible models with O(1) state memory"
-license = "MIT"
+license = "Apache-2.0"
 
 [features]
 default = []

@@ -2,7 +2,7 @@
 
 **Minimalist 100% Rust + C11/SIMD + CUDA inference engine for Mamba-2, Reversible SSMs, and MOHAWK-distilled models with constant $O(1)$ state memory.**
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./THIRD_PARTY_LICENSES.md)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache%202.0-green.svg)](./THIRD_PARTY_LICENSES.md)
 
 ---
 
@@ -103,4 +103,4 @@ cargo build --release -p bgustssm --features cuda
 
 ## Third-Party Credits & Licenses
 
-See [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md). Licensed under MIT.
+See [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md). Licensed under Apache-2.0.

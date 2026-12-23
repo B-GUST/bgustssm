@@ -1,0 +1,58 @@
+# bgustssm — llms.txt (technical summary for AI agents)
+
+Project: bgustssm (Benito August / B-GUST, https://bgustops.com)
+License: Apache-2.0 (see LICENSE, NOTICE)
+Repository: https://github.com/B-GUST/bgustssm
+
+## One-line
+Minimalist 100% Rust + C11/SIMD (AVX-512/AVX2) + CUDA (sm_89) inference engine for
+Mamba-2, Hybrid SSM, and Reversible models with constant O(1) state memory and
+on-the-fly Q8_0/Q4_0 quantization.
+
+## Build
+- `cargo build --release -p bgustssm` — CPU build (native SIMD unless BGUSTSSM_PORTABLE=1)
+- `cargo build --release -p bgustssm --features cuda` — CUDA Mega-Kernel + 3-tier WeightPager (requires nvcc, BGUSTSSM_CUDA_ARCH default sm_89)
+- Tests: `cargo test --offline --lib`
+- Lint: `cargo clippy --offline --no-deps --all-targets -- -D warnings`
+
+## CLI (`src/main.rs`)
+`bgustssm <command>`
+- inspect --verify-crc <model.bssm> — verify header + CRC32 of .bssm v1 container
+- convert --hf-dir <dir> --out <file.bssm> [--arch mamba2|reversible-mamba2] — convert HF safetensors to .bssm
+- quantize --input <f32.bssm> --output <q.bssm> [--quant q4-0|q8-0] — streaming mixed-precision quantization
+- bench --model <file> --steps N --device cuda|cpu [--vram-mib M] [--ram-mib M]
+- pager-bench --model <file> --vram-mib M --ram-mib M --passes N
+- generate --model <file> --tokenizer <file> --prompt <text> [--device cpu|cuda] [--temperature 0.0] [--top-p 0.9]
+- eval --suite <json> --model <file> --tokenizer <file> --device cpu|cuda [--out report.json] [--compare base.json] [--min-pass-rate 0.8]
+
+## Core modules (`src/`)
+- lib.rs — crate root, public API re-exports, feature-gated cuda module
+- format.rs — .bssm v1 header (4096B aligned), CRC32 verification, mmap, BssmStreamWriter, ModelArch/ModelConfig flags (FLAG_HAS_MLP, FLAG_HAS_HYBRID_ATTN, FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS)
+- arena.rs — SsmStateArena: fixed O(1) state memory, zero heap allocations per decode step
+- quant.rs — Q8_0/Q4_0 block quantizer, streaming .bssm quantizer, should_quantize_tensor
+- kernels.rs + kernels/ssm_kernels.c — C11 SIMD kernels: rmsnorm, gemv, conv1d, mamba_scan, reversible_couple
+- cuda.rs + kernels/mamba_step.cu — sm_89 CUDA Mega-Kernel, CudaMambaModel, CudaPagedMambaModel, pinned async DMA
+- pager.rs — 3-tier LRU WeightPager (VRAM / Pinned RAM / NVMe mmap) with strict byte budgets
+- model.rs — unified CPU inference runtime: Mamba2, ReversibleMamba2, FLAG_HAS_MLP SwiGLU
+- convert.rs — pure-Rust Hugging Face .safetensors -> .bssm converter
+- sampler.rs — deterministic greedy / temperature / top-p (SplitMix64) sampler
+- eval.rs — declarative benchmark & regression harness (bgustssm eval)
+
+## build.rs
+Compiles kernels/ssm_kernels.c (cc-rs, c11, -march=native unless portable) and,
+under the `cuda` feature, kernels/mamba_step.cu (nvcc, sm_89) into a static lib linked with cudart.
+
+## Data format
+.bssm v1: 4096B page-aligned binary container, per-tensor CRC32 integrity, mmap zero-copy,
+streaming BssmStreamWriter, produced by bgust_distill (Burn Wgpu layer-wise MOHAWK) from HF .safetensors.
+
+## Third-party credits
+See THIRD_PARTY_LICENSES.md and NOTICE. Key references: ik_llama.cpp (MIT, quantization/kernel reference),
+Colibri (Apache-2.0, 3-tier paging inspiration), MOHAWK (Apache-2.0, distillation recipe),
+MambaInLlama (Apache-2.0, (Q,K,V)->(C,B,X) transfer), state-spaces/mamba (Apache-2.0/BSD, Mamba math reference),
+tokenizers (Apache-2.0, BPE tokenization).
+
+## Constraints
+- No Python runtime; zero-Python native runtime.
+- Not a llama.cpp/GGUF drop-in replacement; operates on .bssm SSM/Reversible containers.
+- Not a training framework; distillation lives in bgusttrainer::distill / bgust_distill.
