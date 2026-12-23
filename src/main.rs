@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Result};
 use bgustssm::{
-    compare_reports, convert_hf_dir_to_bssm, quantize_bssm_file, run_eval_suite,
-    simd_backend_name, BssmFile, DType, EvalReport, EvalStepper, EvalSuite, MambaModel, ModelArch,
-    PagerConfig, Sampler, SamplingParams, SsmStateArena, WeightPager,
+    compare_reports, convert_hf_dir_to_bssm, persist_eval_report, quantize_bssm_file,
+    run_eval_suite, simd_backend_name, BssmFile, DType, EvalReport, EvalStepper, EvalSuite,
+    MambaModel, ModelArch, PagerConfig, Sampler, SamplingParams, SsmStateArena, SurrealSinkConfig,
+    WeightPager,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -189,6 +190,16 @@ enum Command {
         /// CI gate: exit with non-zero status if `pass_rate < min_pass_rate` (0.0..=1.0).
         #[arg(long, default_value_t = 0.0)]
         min_pass_rate: f64,
+        /// Optional SurrealDB HTTP endpoint (e.g. `http://127.0.0.1:8000`); when set, the
+        /// evaluation report is persisted into the `mlops_evals` table.
+        #[arg(long)]
+        surrealdb_url: Option<String>,
+        /// Experiment name stored alongside the persisted SurrealDB eval record.
+        #[arg(long, default_value = "bgust_ssm_eval")]
+        experiment: String,
+        /// Optional run id linking the eval record with `mlops_runs.run_id`.
+        #[arg(long)]
+        run_id: Option<String>,
     },
 }
 
@@ -496,6 +507,9 @@ fn main() -> Result<()> {
             out,
             compare,
             min_pass_rate,
+            surrealdb_url,
+            experiment,
+            run_id,
         } => {
             let eval_suite = EvalSuite::from_file(&suite)?;
             let file = BssmFile::open(&model, false)?;
@@ -563,6 +577,13 @@ fn main() -> Result<()> {
                     "comparison": comparison,
                 }))?
             );
+
+            if let Some(surreal_url) = surrealdb_url.as_deref() {
+                let sink = SurrealSinkConfig::from_env(surreal_url)?;
+                let eval_id =
+                    persist_eval_report(&sink, &report, run_id.as_deref(), experiment.as_str())?;
+                eprintln!("[bgustssm] eval report persisted to SurrealDB (eval_id={eval_id})");
+            }
 
             if report.pass_rate + 1e-9 < min_pass_rate {
                 return Err(anyhow!(

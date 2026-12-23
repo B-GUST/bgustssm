@@ -9,6 +9,7 @@ pub mod cuda;
 pub mod eval;
 pub mod format;
 pub mod kernels;
+pub mod mlops_sink;
 pub mod model;
 pub mod pager;
 pub mod quant;
@@ -32,6 +33,10 @@ pub use format::{
     FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS, PAGE_ALIGNMENT,
 };
 pub use kernels::simd_backend_name;
+pub use mlops_sink::{
+    base64_encode, build_create_sql, build_eval_record, persist_eval_report, EvalCaseSummary,
+    EvalRecord, SurrealSinkConfig,
+};
 pub use model::MambaModel;
 pub use pager::{MemoryTier, PagerConfig, PagerStats, WeightPager};
 pub use quant::{
