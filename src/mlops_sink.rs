@@ -147,7 +147,7 @@ pub struct EvalRecord {
 ///
 /// Sequence (SurrealDB v3 compatible):
 /// 1. bootstrap over `/sql` **without** `surreal-ns`/`surreal-db` headers:
-///    `DEFINE NAMESPACE IF NOT EXISTS <ns>; USE <ns>; DEFINE DATABASE IF NOT EXISTS <db>;`
+///    `DEFINE NAMESPACE IF NOT EXISTS <ns>; USE NS <ns>; DEFINE DATABASE IF NOT EXISTS <db>;`
 /// 2. `CREATE mlops_evals CONTENT { ... };` **with** `surreal-ns`/`surreal-db`
 ///    headers, inserting the [`EvalRecord`] built from `report`.
 ///
@@ -164,7 +164,7 @@ pub fn persist_eval_report(
     let ns = cfg.ns.as_str();
     let db = cfg.db.as_str();
     let bootstrap = format!(
-        "DEFINE NAMESPACE IF NOT EXISTS {ns}; USE {ns}; DEFINE DATABASE IF NOT EXISTS {db};"
+        "DEFINE NAMESPACE IF NOT EXISTS {ns}; USE NS {ns}; DEFINE DATABASE IF NOT EXISTS {db};"
     );
     let bootstrap_response = post_sql(cfg, &bootstrap, None)?;
     ensure_surreal_ok(&bootstrap_response)?;
@@ -1028,7 +1028,7 @@ mod tests {
         assert!(bootstrap.header("surreal-db").is_none());
         let bootstrap_sql = String::from_utf8_lossy(&bootstrap.body).into_owned();
         assert!(bootstrap_sql.contains("DEFINE NAMESPACE IF NOT EXISTS testns"));
-        assert!(bootstrap_sql.contains("USE testns"));
+        assert!(bootstrap_sql.contains("USE NS testns"));
         assert!(bootstrap_sql.contains("DEFINE DATABASE IF NOT EXISTS testdb"));
 
         // Request 2: CREATE with surreal-ns/surreal-db headers.
