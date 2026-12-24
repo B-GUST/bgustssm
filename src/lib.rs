@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod mlops_sink;
 pub mod model;
 pub mod pager;
+pub mod perplexity;
 pub mod quant;
 pub mod sampler;
 
@@ -34,11 +35,16 @@ pub use format::{
 };
 pub use kernels::simd_backend_name;
 pub use mlops_sink::{
-    base64_encode, build_create_sql, build_eval_record, persist_eval_report, EvalCaseSummary,
-    EvalRecord, SurrealSinkConfig,
+    base64_encode, build_create_sql, build_eval_record, build_perplexity_create_sql,
+    build_perplexity_record, persist_eval_report, persist_perplexity_report, EvalCaseSummary,
+    EvalRecord, PerplexityRecord, SurrealSinkConfig,
 };
 pub use model::MambaModel;
 pub use pager::{MemoryTier, PagerConfig, PagerStats, WeightPager};
+pub use perplexity::{
+    accumulate_windowed_nll, build_perplexity_report, run_perplexity, sliding_windows, token_nll,
+    PerplexityConfig, PerplexityReport, PerplexityStats, WindowSpan,
+};
 pub use quant::{
     encode_f32_tensor_for_bssm, quantize_bssm_file, quantize_q4_0, quantize_q8_0,
     should_quantize_tensor, QuantizeReport,

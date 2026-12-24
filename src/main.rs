@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Result};
 use bgustssm::{
-    compare_reports, convert_hf_dir_to_bssm, persist_eval_report, quantize_bssm_file,
-    run_eval_suite, simd_backend_name, BssmFile, DType, EvalReport, EvalStepper, EvalSuite,
-    MambaModel, ModelArch, PagerConfig, Sampler, SamplingParams, SsmStateArena, SurrealSinkConfig,
-    WeightPager,
+    compare_reports, convert_hf_dir_to_bssm, persist_eval_report, persist_perplexity_report,
+    quantize_bssm_file, run_eval_suite, run_perplexity, simd_backend_name, BssmFile, DType,
+    EvalReport, EvalStepper, EvalSuite, MambaModel, ModelArch, PagerConfig, PerplexityConfig,
+    Sampler, SamplingParams, SsmStateArena, SurrealSinkConfig, WeightPager,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -198,6 +198,49 @@ enum Command {
         #[arg(long, default_value = "bgust_ssm_eval")]
         experiment: String,
         /// Optional run id linking the eval record with `mlops_runs.run_id`.
+        #[arg(long)]
+        run_id: Option<String>,
+    },
+    /// Measure native perplexity (mean NLL, PPL, bits/byte) over a plain-text corpus.
+    Perplexity {
+        /// Path to the `.bssm` model file.
+        #[arg(long)]
+        model: PathBuf,
+        /// Path to Hugging Face `tokenizer.json`.
+        #[arg(long)]
+        tokenizer: PathBuf,
+        /// Path to the plain-text corpus (e.g. WikiText-2).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Sliding-window context length in tokens.
+        #[arg(long, default_value_t = 512)]
+        context_len: usize,
+        /// Sliding-window stride in tokens.
+        #[arg(long, default_value_t = 256)]
+        stride: usize,
+        /// Optional cap on how many corpus tokens are evaluated.
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Execution backend (`cpu` SIMD or `cuda` GPU Mega-Kernel).
+        #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
+        device: DeviceArg,
+        /// Optional strict VRAM budget in MiB (enables 3-tier `WeightPager` on `--device cuda`).
+        #[arg(long)]
+        vram_mib: Option<usize>,
+        /// Host pinned RAM budget in MiB when `--vram-mib` is set.
+        #[arg(long, default_value_t = 2048)]
+        ram_mib: usize,
+        /// Optional output path to write the full JSON perplexity report.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional SurrealDB HTTP endpoint (e.g. `http://127.0.0.1:8000`); when set, the
+        /// perplexity report is persisted into the `mlops_perplexity` table.
+        #[arg(long)]
+        surrealdb_url: Option<String>,
+        /// Experiment name stored alongside the persisted SurrealDB perplexity record.
+        #[arg(long, default_value = "bgust_ssm_ppl")]
+        experiment: String,
+        /// Optional run id linking the perplexity record with `mlops_runs.run_id`.
         #[arg(long)]
         run_id: Option<String>,
     },
@@ -591,6 +634,88 @@ fn main() -> Result<()> {
                     report.pass_rate * 100.0,
                     min_pass_rate * 100.0
                 ));
+            }
+        }
+        Command::Perplexity {
+            model,
+            tokenizer,
+            corpus,
+            context_len,
+            stride,
+            max_tokens,
+            device,
+            vram_mib,
+            ram_mib,
+            out,
+            surrealdb_url,
+            experiment,
+            run_id,
+        } => {
+            let tok = Tokenizer::from_file(&tokenizer)
+                .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tokenizer.display()))?;
+            let file = BssmFile::open(&model, false)?;
+            let cfg = PerplexityConfig {
+                context_len,
+                stride,
+                max_tokens,
+            };
+            let report = match device {
+                DeviceArg::Cpu => {
+                    let mut engine = MambaModel::from_bssm(file)?;
+                    let backend = format!("cpu/{}", simd_backend_name());
+                    run_perplexity(&mut engine, &model, &backend, &corpus, &tok, &cfg)?
+                }
+                DeviceArg::Cuda => {
+                    #[cfg(feature = "cuda")]
+                    {
+                        let info = bgustssm::cuda_device_info()?;
+                        if let Some(v_mib) = vram_mib {
+                            let mut engine = bgustssm::CudaPagedMambaModel::from_bssm_paged(
+                                &file,
+                                PagerConfig {
+                                    vram_budget_bytes: v_mib * 1024 * 1024,
+                                    ram_budget_bytes: ram_mib * 1024 * 1024,
+                                    prefetch_depth: 1,
+                                },
+                            )?;
+                            let backend = format!("cuda-paged/{} ({v_mib}MiB)", info.name);
+                            run_perplexity(&mut engine, &model, &backend, &corpus, &tok, &cfg)?
+                        } else {
+                            let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
+                            let backend = format!("cuda/{}", info.name);
+                            run_perplexity(&mut engine, &model, &backend, &corpus, &tok, &cfg)?
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        let _ = (vram_mib, ram_mib);
+                        return Err(anyhow!(
+                            "bgustssm was built without CUDA support; rebuild with `--features cuda`"
+                        ));
+                    }
+                }
+            };
+
+            if let Some(out_path) = &out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(out_path, serde_json::to_string_pretty(&report)?)?;
+            }
+
+            println!("{}", serde_json::to_string_pretty(&report)?);
+
+            if let Some(surreal_url) = surrealdb_url.as_deref() {
+                let sink = SurrealSinkConfig::from_env(surreal_url)?;
+                let ppl_id = persist_perplexity_report(
+                    &sink,
+                    &report,
+                    run_id.as_deref(),
+                    experiment.as_str(),
+                )?;
+                eprintln!("[bgustssm] perplexity report persisted to SurrealDB (ppl_id={ppl_id})");
             }
         }
     }

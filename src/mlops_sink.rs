@@ -4,7 +4,7 @@
 //! using only `std::net::TcpStream` + `serde_json` (no `reqwest`, no TLS, no
 //! extra crates), plus an automatic SurrealDB v3 compatible bootstrap
 //! (`DEFINE NAMESPACE` / `USE` / `DEFINE DATABASE`) before writing rows into
-//! the `mlops_evals` table.
+//! the `mlops_evals` / `mlops_perplexity` tables.
 //!
 //! Security hardening:
 //! - only plain `http://` endpoints are accepted (`https://`, `file://`, ...
@@ -23,6 +23,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::eval::EvalReport;
+use crate::perplexity::PerplexityReport;
 
 /// Hard timeout applied to TCP connect, read, and write operations.
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -35,6 +36,9 @@ const ENV_DB: &str = "SURREALDB_DB";
 
 /// Table that stores persisted `bgustssm eval` reports.
 const EVALS_TABLE: &str = "mlops_evals";
+
+/// Table that stores persisted `bgustssm perplexity` reports.
+const PERPLEXITY_TABLE: &str = "mlops_perplexity";
 
 /// Connection settings for the SurrealDB `/sql` sink.
 ///
@@ -177,7 +181,7 @@ pub fn persist_eval_report(
 /// Map an [`EvalReport`] into the `mlops_evals` row shape.
 pub fn build_eval_record(report: &EvalReport, run_id: Option<&str>, experiment: &str) -> EvalRecord {
     let created_at = now_epoch_ms();
-    let eval_id = generate_eval_id(created_at);
+    let eval_id = generate_record_id("eval", created_at);
     let run_id = run_id.map(|value| value.to_string()).filter(|s| !s.is_empty());
     let cases = report
         .cases
@@ -234,6 +238,95 @@ pub fn build_create_sql(record: &EvalRecord) -> Result<String> {
     let payload = serde_json::to_string(record)
         .map_err(|e| anyhow!("failed to serialize eval record: {e}"))?;
     Ok(format!("CREATE {EVALS_TABLE} CONTENT {payload};"))
+}
+
+/// Complete `mlops_perplexity` row: one [`PerplexityReport`] flattened with
+/// MLOps metadata (`run_id`, `experiment`, `created_at`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerplexityRecord {
+    pub ppl_id: String,
+    pub run_id: Option<String>,
+    pub experiment: String,
+    pub model_path: String,
+    pub backend: String,
+    pub corpus_path: String,
+    pub evaluated_tokens: usize,
+    pub mean_nll: f64,
+    pub perplexity: f64,
+    pub bits_per_byte: f64,
+    pub tokens_per_sec: f64,
+    pub state_memory_constant: bool,
+    pub max_arena_bytes: u64,
+    pub created_at: u64,
+}
+
+/// Map a [`PerplexityReport`] into the `mlops_perplexity` row shape.
+pub fn build_perplexity_record(
+    report: &PerplexityReport,
+    run_id: Option<&str>,
+    experiment: &str,
+) -> PerplexityRecord {
+    let created_at = now_epoch_ms();
+    let ppl_id = generate_record_id("ppl", created_at);
+    let run_id = run_id.map(|value| value.to_string()).filter(|s| !s.is_empty());
+    PerplexityRecord {
+        ppl_id,
+        run_id,
+        experiment: experiment.to_string(),
+        model_path: report.model_path.clone(),
+        backend: report.backend.clone(),
+        corpus_path: report.corpus_path.clone(),
+        evaluated_tokens: report.evaluated_tokens,
+        mean_nll: report.mean_nll,
+        perplexity: report.perplexity,
+        bits_per_byte: report.bits_per_byte,
+        tokens_per_sec: report.tokens_per_sec,
+        state_memory_constant: report.state_memory_constant,
+        max_arena_bytes: report.max_arena_bytes,
+        created_at,
+    }
+}
+
+/// Build the `CREATE mlops_perplexity CONTENT { ... };` statement for a record.
+///
+/// The record is serialized with `serde_json`, so every value is quoted/escaped
+/// by the serializer and cannot break out of the SurrealQL object literal.
+pub fn build_perplexity_create_sql(record: &PerplexityRecord) -> Result<String> {
+    let payload = serde_json::to_string(record)
+        .map_err(|e| anyhow!("failed to serialize perplexity record: {e}"))?;
+    Ok(format!("CREATE {PERPLEXITY_TABLE} CONTENT {payload};"))
+}
+
+/// Persist a full [`PerplexityReport`] into SurrealDB and return the generated
+/// `ppl_id`.
+///
+/// Same sequence and security posture as [`persist_eval_report`]: the
+/// SurrealDB v3 compatible bootstrap (`DEFINE NAMESPACE IF NOT EXISTS <ns>;
+/// USE NS <ns>; DEFINE DATABASE IF NOT EXISTS <db>;`) runs over `/sql` without
+/// `surreal-ns`/`surreal-db` headers, then `CREATE mlops_perplexity CONTENT
+/// { ... };` runs with them. Endpoint validation (http-only, SSRF link-local
+/// guard) and hard timeouts are enforced by the shared transport.
+///
+/// `run_id` is optional and can link the row with `mlops_runs.run_id`;
+/// `experiment` defaults to the CLI value (`bgust_ssm_ppl`).
+pub fn persist_perplexity_report(
+    cfg: &SurrealSinkConfig,
+    report: &PerplexityReport,
+    run_id: Option<&str>,
+    experiment: &str,
+) -> Result<String> {
+    let record = build_perplexity_record(report, run_id, experiment);
+    let ns = cfg.ns.as_str();
+    let db = cfg.db.as_str();
+    let bootstrap = format!(
+        "DEFINE NAMESPACE IF NOT EXISTS {ns}; USE NS {ns}; DEFINE DATABASE IF NOT EXISTS {db};"
+    );
+    let bootstrap_response = post_sql(cfg, &bootstrap, None)?;
+    ensure_surreal_ok(&bootstrap_response)?;
+    let create_sql = build_perplexity_create_sql(&record)?;
+    let create_response = post_sql(cfg, &create_sql, Some((ns, db)))?;
+    ensure_surreal_ok(&create_response)?;
+    Ok(record.ppl_id)
 }
 
 /// Minimal standard Base64 encoder (RFC 4648) with padding — no external crates.
@@ -296,8 +389,8 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Generate a unique, opaque `eval_id` from timestamp, pid, and hash entropy.
-fn generate_eval_id(created_ms: u64) -> String {
+/// Generate a unique, opaque record id from timestamp, pid, and hash entropy.
+fn generate_record_id(prefix: &str, created_ms: u64) -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = RandomState::new().build_hasher();
@@ -305,7 +398,7 @@ fn generate_eval_id(created_ms: u64) -> String {
     hasher.write_u32(std::process::id());
     let entropy = hasher.finish();
     let pid = std::process::id();
-    format!("eval_{created_ms:013}_{pid:08x}_{entropy:016x}")
+    format!("{prefix}_{created_ms:013}_{pid:08x}_{entropy:016x}")
 }
 
 /// Parsed and validated SurrealDB HTTP endpoint.
@@ -1045,6 +1138,134 @@ mod tests {
         assert!(create_sql.contains("\"run_id\":\"run-42\""));
         assert!(create_sql.contains("\"experiment\":\"exp_a\""));
         assert!(create_sql.contains("\"suite_name\":\"smoke\""));
+
+        handle.join().expect("mock server thread");
+    }
+
+    fn sample_perplexity_report() -> PerplexityReport {
+        PerplexityReport {
+            model_path: "models/tiny.bssm".to_string(),
+            backend: "cpu/simd".to_string(),
+            corpus_path: "corpora/wikitext2.txt".to_string(),
+            total_tokens: 1000,
+            evaluated_tokens: 999,
+            total_bytes: 5000,
+            mean_nll: 4.2,
+            perplexity: 66.6863,
+            bits_per_byte: 0.91,
+            elapsed_secs: 1.5,
+            tokens_per_sec: 666.0,
+            windows_evaluated: 4,
+            state_memory_constant: true,
+            max_arena_bytes: 2048,
+        }
+    }
+
+    #[test]
+    fn create_sql_serializes_the_expected_mlops_perplexity_shape() {
+        let record = PerplexityRecord {
+            ppl_id: "ppl_1".to_string(),
+            run_id: Some("run-9".to_string()),
+            experiment: "exp".to_string(),
+            model_path: "m.bssm".to_string(),
+            backend: "cpu".to_string(),
+            corpus_path: "c.txt".to_string(),
+            evaluated_tokens: 999,
+            mean_nll: 4.2,
+            perplexity: 66.6863,
+            bits_per_byte: 0.91,
+            tokens_per_sec: 666.0,
+            state_memory_constant: true,
+            max_arena_bytes: 2048,
+            created_at: 1_700_000_000_000,
+        };
+        let sql = build_perplexity_create_sql(&record).expect("create sql");
+        assert!(sql.starts_with("CREATE mlops_perplexity CONTENT {"));
+        assert!(sql.ends_with("};"));
+        let payload = sql
+            .strip_prefix("CREATE mlops_perplexity CONTENT ")
+            .and_then(|rest| rest.strip_suffix(';'))
+            .expect("create sql shape");
+        let parsed: serde_json::Value = serde_json::from_str(payload).expect("embedded json");
+        for field in [
+            "ppl_id",
+            "run_id",
+            "experiment",
+            "model_path",
+            "backend",
+            "corpus_path",
+            "evaluated_tokens",
+            "mean_nll",
+            "perplexity",
+            "bits_per_byte",
+            "tokens_per_sec",
+            "state_memory_constant",
+            "max_arena_bytes",
+            "created_at",
+        ] {
+            assert!(parsed.get(field).is_some(), "missing field {field}");
+        }
+        assert_eq!(parsed["ppl_id"].as_str(), Some("ppl_1"));
+        assert_eq!(parsed["run_id"].as_str(), Some("run-9"));
+        assert_eq!(parsed["evaluated_tokens"].as_u64(), Some(999));
+        assert_eq!(parsed["max_arena_bytes"].as_u64(), Some(2048));
+        assert!(parsed["state_memory_constant"].as_bool().unwrap_or(false));
+    }
+
+    #[test]
+    fn build_perplexity_record_maps_report_metrics() {
+        let report = sample_perplexity_report();
+        let record = build_perplexity_record(&report, Some("run-7"), "exp_ppl");
+        assert!(record.ppl_id.starts_with("ppl_"));
+        assert_eq!(record.run_id.as_deref(), Some("run-7"));
+        assert_eq!(record.experiment, "exp_ppl");
+        assert_eq!(record.model_path, "models/tiny.bssm");
+        assert_eq!(record.backend, "cpu/simd");
+        assert_eq!(record.corpus_path, "corpora/wikitext2.txt");
+        assert_eq!(record.evaluated_tokens, 999);
+        assert!((record.mean_nll - 4.2).abs() < 1e-9);
+        assert!((record.perplexity - 66.6863).abs() < 1e-9);
+        assert!((record.bits_per_byte - 0.91).abs() < 1e-9);
+        assert!((record.tokens_per_sec - 666.0).abs() < 1e-9);
+        assert!(record.state_memory_constant);
+        assert_eq!(record.max_arena_bytes, 2048);
+        assert!(record.created_at > 0);
+
+        let without_run = build_perplexity_record(&report, Some(""), "exp_ppl");
+        assert!(without_run.run_id.is_none());
+    }
+
+    #[test]
+    fn persist_perplexity_report_runs_bootstrap_then_create() {
+        let (addr, rx, handle) = mock_sql_server(2);
+        let url = format!("http://{addr}");
+        let cfg = SurrealSinkConfig::from_options(&url, None, None, Some("testns"), Some("testdb"))
+            .expect("sink config");
+        let report = sample_perplexity_report();
+        let ppl_id = persist_perplexity_report(&cfg, &report, Some("run-42"), "exp_ppl")
+            .expect("persist perplexity report");
+        assert!(ppl_id.starts_with("ppl_"));
+
+        // Request 1: bootstrap without surreal-ns/surreal-db headers.
+        let bootstrap = rx.recv().expect("bootstrap request");
+        assert_eq!(bootstrap.start_line, "POST /sql HTTP/1.1");
+        assert!(bootstrap.header("surreal-ns").is_none());
+        assert!(bootstrap.header("surreal-db").is_none());
+        let bootstrap_sql = String::from_utf8_lossy(&bootstrap.body).into_owned();
+        assert!(bootstrap_sql.contains("DEFINE NAMESPACE IF NOT EXISTS testns"));
+        assert!(bootstrap_sql.contains("USE NS testns"));
+        assert!(bootstrap_sql.contains("DEFINE DATABASE IF NOT EXISTS testdb"));
+
+        // Request 2: CREATE with surreal-ns/surreal-db headers.
+        let create = rx.recv().expect("create request");
+        assert_eq!(create.header("surreal-ns"), Some("testns"));
+        assert_eq!(create.header("surreal-db"), Some("testdb"));
+        let create_sql = String::from_utf8_lossy(&create.body).into_owned();
+        assert!(create_sql.starts_with("CREATE mlops_perplexity CONTENT {"));
+        assert!(create_sql.ends_with("};"));
+        assert!(create_sql.contains("\"run_id\":\"run-42\""));
+        assert!(create_sql.contains("\"experiment\":\"exp_ppl\""));
+        assert!(create_sql.contains("\"corpus_path\":\"corpora/wikitext2.txt\""));
 
         handle.join().expect("mock server thread");
     }
