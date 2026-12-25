@@ -27,6 +27,10 @@ struct BssmCudaConfig {
     d_conv: u32,
     dt_rank: u32,
     max_d_ff: u32,
+    max_q_dim: u32,
+    max_kv_dim: u32,
+    max_attn_window: u32,
+    num_hybrid_layers: u32,
     vocab_size: u32,
     use_reversible: u32,
     tied_embeddings: u32,
@@ -35,6 +39,8 @@ struct BssmCudaConfig {
 
 #[repr(C)]
 struct BssmCudaLayerWeightsHost {
+    is_hybrid_attn: u32,
+    hybrid_slot_idx: u32,
     norm_w: *const f32,
     in_proj_w: *const c_void,
     in_proj_bytes: usize,
@@ -53,6 +59,26 @@ struct BssmCudaLayerWeightsHost {
     out_proj_w: *const c_void,
     out_proj_bytes: usize,
     out_proj_dtype: u32,
+    attn_n_heads: u32,
+    attn_n_kv_heads: u32,
+    attn_head_dim: u32,
+    attn_window_size: u32,
+    attn_rope_theta: f32,
+    q_proj_w: *const c_void,
+    q_proj_bytes: usize,
+    q_proj_dtype: u32,
+    q_proj_b: *const f32,
+    k_proj_w: *const c_void,
+    k_proj_bytes: usize,
+    k_proj_dtype: u32,
+    k_proj_b: *const f32,
+    v_proj_w: *const c_void,
+    v_proj_bytes: usize,
+    v_proj_dtype: u32,
+    v_proj_b: *const f32,
+    o_proj_w: *const c_void,
+    o_proj_bytes: usize,
+    o_proj_dtype: u32,
     d_ff: u32,
     post_norm_w: *const f32,
     gate_proj_w: *const c_void,
@@ -68,6 +94,8 @@ struct BssmCudaLayerWeightsHost {
 
 #[repr(C)]
 struct BssmCudaLayerWeightsDev {
+    is_hybrid_attn: u32,
+    hybrid_slot_idx: u32,
     norm_w: *const f32,
     in_proj_w: *const c_void,
     in_proj_dtype: u32,
@@ -82,6 +110,22 @@ struct BssmCudaLayerWeightsDev {
     d_skip: *const f32,
     out_proj_w: *const c_void,
     out_proj_dtype: u32,
+    attn_n_heads: u32,
+    attn_n_kv_heads: u32,
+    attn_head_dim: u32,
+    attn_window_size: u32,
+    attn_rope_theta: f32,
+    q_proj_w: *const c_void,
+    q_proj_dtype: u32,
+    q_proj_b: *const f32,
+    k_proj_w: *const c_void,
+    k_proj_dtype: u32,
+    k_proj_b: *const f32,
+    v_proj_w: *const c_void,
+    v_proj_dtype: u32,
+    v_proj_b: *const f32,
+    o_proj_w: *const c_void,
+    o_proj_dtype: u32,
     d_ff: u32,
     post_norm_w: *const f32,
     gate_proj_w: *const c_void,
@@ -432,14 +476,17 @@ impl CudaMambaModel {
             );
         }
 
-        let dt_proj0 = file
-            .tensor_info("backbone.layers.0.mixer.dt_proj.weight")
-            .ok_or_else(|| anyhow!("missing layer 0 dt_proj.weight"))?;
-        ensure!(
-            dt_proj0.shape.len() == 2 && dt_proj0.shape[0] as usize == d_inner,
-            "layer 0 dt_proj.weight shape mismatch"
-        );
-        let dt_rank = dt_proj0.shape[1] as usize;
+        let mut dt_rank = 0usize;
+        for i in 0..n_layers {
+            if let Some(dt_proj) = file.tensor_info(&format!("backbone.layers.{i}.mixer.dt_proj.weight")) {
+                ensure!(
+                    dt_proj.shape.len() == 2 && dt_proj.shape[0] as usize == d_inner,
+                    "layer {i} dt_proj.weight shape mismatch"
+                );
+                dt_rank = dt_proj.shape[1] as usize;
+                break;
+            }
+        }
 
         let (emb_bytes, emb_dtype) = require_raw_tensor(file, "backbone.embeddings.weight")?;
         let norm_f_ptr = require_f32_ptr(file, "backbone.norm_f.weight")?;
@@ -458,13 +505,12 @@ impl CudaMambaModel {
 
         let mut host_layers = Vec::with_capacity(n_layers);
         let mut max_d_ff = 0u32;
+        let mut max_q_dim = 0u32;
+        let mut max_kv_dim = 0u32;
+        let mut max_attn_window = 0u32;
+        let mut num_hybrid_layers = 0u32;
         for i in 0..n_layers {
             let p = format!("backbone.layers.{i}");
-            let (in_b, in_dt) = require_raw_tensor(file, &format!("{p}.mixer.in_proj.weight"))?;
-            let (xp_b, xp_dt) = require_raw_tensor(file, &format!("{p}.mixer.x_proj.weight"))?;
-            let (dt_b, dt_dt) = require_raw_tensor(file, &format!("{p}.mixer.dt_proj.weight"))?;
-            let (op_b, op_dt) = require_raw_tensor(file, &format!("{p}.mixer.out_proj.weight"))?;
-
             let gate_name = format!("{p}.mlp.gate_proj.weight");
             let (
                 d_ff,
@@ -518,37 +564,148 @@ impl CudaMambaModel {
                 )
             };
 
-            host_layers.push(BssmCudaLayerWeightsHost {
-                norm_w: require_f32_ptr(file, &format!("{p}.norm.weight"))?,
-                in_proj_w: in_b.as_ptr() as *const c_void,
-                in_proj_bytes: in_b.len(),
-                in_proj_dtype: in_dt,
-                conv1d_w: require_f32_ptr(file, &format!("{p}.mixer.conv1d.weight"))?,
-                conv1d_b: optional_f32_ptr(file, &format!("{p}.mixer.conv1d.bias"))?,
-                x_proj_w: xp_b.as_ptr() as *const c_void,
-                x_proj_bytes: xp_b.len(),
-                x_proj_dtype: xp_dt,
-                dt_proj_w: dt_b.as_ptr() as *const c_void,
-                dt_proj_bytes: dt_b.len(),
-                dt_proj_dtype: dt_dt,
-                dt_proj_b: optional_f32_ptr(file, &format!("{p}.mixer.dt_proj.bias"))?,
-                a_log: require_f32_ptr(file, &format!("{p}.mixer.A_log"))?,
-                d_skip: optional_f32_ptr(file, &format!("{p}.mixer.D"))?,
-                out_proj_w: op_b.as_ptr() as *const c_void,
-                out_proj_bytes: op_b.len(),
-                out_proj_dtype: op_dt,
-                d_ff,
-                post_norm_w,
-                gate_proj_w,
-                gate_proj_bytes,
-                gate_proj_dtype,
-                up_proj_w,
-                up_proj_bytes,
-                up_proj_dtype,
-                down_proj_w,
-                down_proj_bytes,
-                down_proj_dtype,
-            });
+            let q_name = format!("{p}.attn.q_proj.weight");
+            if let Some(q_info) = file.tensor_info(&q_name) {
+                let meta = file
+                    .tensor_f32_slice(&format!("{p}.attn.meta"))
+                    .ok_or_else(|| anyhow!("missing {p}.attn.meta"))?;
+                ensure!(meta.len() == 4, "layer {i} attn.meta must have 4 elements");
+                let attn_n_heads = meta[0].round() as u32;
+                let attn_n_kv_heads = meta[1].round() as u32;
+                let attn_window_size = meta[2].round() as u32;
+                let attn_rope_theta = meta[3];
+                let q_dim = q_info.shape[0] as u32;
+                let attn_head_dim = q_dim / attn_n_heads;
+                let kv_dim = attn_n_kv_heads * attn_head_dim;
+                ensure!(
+                    attn_head_dim <= 256,
+                    "CUDA GQA SWA kernel supports head_dim <= 256 (got {attn_head_dim})"
+                );
+
+                let (qb, qdt) = require_raw_tensor(file, &q_name)?;
+                let (kb, kdt) = require_raw_tensor(file, &format!("{p}.attn.k_proj.weight"))?;
+                let (vb, vdt) = require_raw_tensor(file, &format!("{p}.attn.v_proj.weight"))?;
+                let (ob, odt) = require_raw_tensor(file, &format!("{p}.attn.o_proj.weight"))?;
+
+                let slot_idx = num_hybrid_layers;
+                num_hybrid_layers += 1;
+                max_q_dim = max_q_dim.max(q_dim);
+                max_kv_dim = max_kv_dim.max(kv_dim);
+                max_attn_window = max_attn_window.max(attn_window_size);
+
+                host_layers.push(BssmCudaLayerWeightsHost {
+                    is_hybrid_attn: 1,
+                    hybrid_slot_idx: slot_idx,
+                    norm_w: require_f32_ptr(file, &format!("{p}.norm.weight"))?,
+                    in_proj_w: std::ptr::null(),
+                    in_proj_bytes: 0,
+                    in_proj_dtype: 0,
+                    conv1d_w: std::ptr::null(),
+                    conv1d_b: std::ptr::null(),
+                    x_proj_w: std::ptr::null(),
+                    x_proj_bytes: 0,
+                    x_proj_dtype: 0,
+                    dt_proj_w: std::ptr::null(),
+                    dt_proj_bytes: 0,
+                    dt_proj_dtype: 0,
+                    dt_proj_b: std::ptr::null(),
+                    a_log: std::ptr::null(),
+                    d_skip: std::ptr::null(),
+                    out_proj_w: std::ptr::null(),
+                    out_proj_bytes: 0,
+                    out_proj_dtype: 0,
+                    attn_n_heads,
+                    attn_n_kv_heads,
+                    attn_head_dim,
+                    attn_window_size,
+                    attn_rope_theta,
+                    q_proj_w: qb.as_ptr() as *const c_void,
+                    q_proj_bytes: qb.len(),
+                    q_proj_dtype: qdt,
+                    q_proj_b: optional_f32_ptr(file, &format!("{p}.attn.q_proj.bias"))?,
+                    k_proj_w: kb.as_ptr() as *const c_void,
+                    k_proj_bytes: kb.len(),
+                    k_proj_dtype: kdt,
+                    k_proj_b: optional_f32_ptr(file, &format!("{p}.attn.k_proj.bias"))?,
+                    v_proj_w: vb.as_ptr() as *const c_void,
+                    v_proj_bytes: vb.len(),
+                    v_proj_dtype: vdt,
+                    v_proj_b: optional_f32_ptr(file, &format!("{p}.attn.v_proj.bias"))?,
+                    o_proj_w: ob.as_ptr() as *const c_void,
+                    o_proj_bytes: ob.len(),
+                    o_proj_dtype: odt,
+                    d_ff,
+                    post_norm_w,
+                    gate_proj_w,
+                    gate_proj_bytes,
+                    gate_proj_dtype,
+                    up_proj_w,
+                    up_proj_bytes,
+                    up_proj_dtype,
+                    down_proj_w,
+                    down_proj_bytes,
+                    down_proj_dtype,
+                });
+            } else {
+                let (in_b, in_dt) = require_raw_tensor(file, &format!("{p}.mixer.in_proj.weight"))?;
+                let (xp_b, xp_dt) = require_raw_tensor(file, &format!("{p}.mixer.x_proj.weight"))?;
+                let (dt_b, dt_dt) = require_raw_tensor(file, &format!("{p}.mixer.dt_proj.weight"))?;
+                let (op_b, op_dt) = require_raw_tensor(file, &format!("{p}.mixer.out_proj.weight"))?;
+
+                host_layers.push(BssmCudaLayerWeightsHost {
+                    is_hybrid_attn: 0,
+                    hybrid_slot_idx: 0,
+                    norm_w: require_f32_ptr(file, &format!("{p}.norm.weight"))?,
+                    in_proj_w: in_b.as_ptr() as *const c_void,
+                    in_proj_bytes: in_b.len(),
+                    in_proj_dtype: in_dt,
+                    conv1d_w: require_f32_ptr(file, &format!("{p}.mixer.conv1d.weight"))?,
+                    conv1d_b: optional_f32_ptr(file, &format!("{p}.mixer.conv1d.bias"))?,
+                    x_proj_w: xp_b.as_ptr() as *const c_void,
+                    x_proj_bytes: xp_b.len(),
+                    x_proj_dtype: xp_dt,
+                    dt_proj_w: dt_b.as_ptr() as *const c_void,
+                    dt_proj_bytes: dt_b.len(),
+                    dt_proj_dtype: dt_dt,
+                    dt_proj_b: optional_f32_ptr(file, &format!("{p}.mixer.dt_proj.bias"))?,
+                    a_log: require_f32_ptr(file, &format!("{p}.mixer.A_log"))?,
+                    d_skip: optional_f32_ptr(file, &format!("{p}.mixer.D"))?,
+                    out_proj_w: op_b.as_ptr() as *const c_void,
+                    out_proj_bytes: op_b.len(),
+                    out_proj_dtype: op_dt,
+                    attn_n_heads: 0,
+                    attn_n_kv_heads: 0,
+                    attn_head_dim: 0,
+                    attn_window_size: 0,
+                    attn_rope_theta: 10000.0,
+                    q_proj_w: std::ptr::null(),
+                    q_proj_bytes: 0,
+                    q_proj_dtype: 0,
+                    q_proj_b: std::ptr::null(),
+                    k_proj_w: std::ptr::null(),
+                    k_proj_bytes: 0,
+                    k_proj_dtype: 0,
+                    k_proj_b: std::ptr::null(),
+                    v_proj_w: std::ptr::null(),
+                    v_proj_bytes: 0,
+                    v_proj_dtype: 0,
+                    v_proj_b: std::ptr::null(),
+                    o_proj_w: std::ptr::null(),
+                    o_proj_bytes: 0,
+                    o_proj_dtype: 0,
+                    d_ff,
+                    post_norm_w,
+                    gate_proj_w,
+                    gate_proj_bytes,
+                    gate_proj_dtype,
+                    up_proj_w,
+                    up_proj_bytes,
+                    up_proj_dtype,
+                    down_proj_w,
+                    down_proj_bytes,
+                    down_proj_dtype,
+                });
+            }
         }
 
         let cuda_cfg = BssmCudaConfig {
@@ -559,6 +716,10 @@ impl CudaMambaModel {
             d_conv: d_conv as u32,
             dt_rank: dt_rank as u32,
             max_d_ff,
+            max_q_dim,
+            max_kv_dim,
+            max_attn_window,
+            num_hybrid_layers,
             vocab_size: vocab_size as u32,
             use_reversible: u32::from(use_reversible),
             tied_embeddings: tied_flag,
@@ -636,21 +797,46 @@ impl CudaMambaModel {
     }
 }
 
+enum PagedMixerSpec {
+    Mamba {
+        in_proj_id: usize,
+        in_proj_dtype: u32,
+        conv1d_w_id: usize,
+        conv1d_b_id: Option<usize>,
+        x_proj_id: usize,
+        x_proj_dtype: u32,
+        dt_proj_id: usize,
+        dt_proj_dtype: u32,
+        dt_proj_b_id: Option<usize>,
+        a_log_id: usize,
+        d_skip_id: Option<usize>,
+        out_proj_id: usize,
+        out_proj_dtype: u32,
+    },
+    HybridAttn {
+        hybrid_slot_idx: u32,
+        attn_n_heads: u32,
+        attn_n_kv_heads: u32,
+        attn_head_dim: u32,
+        attn_window_size: u32,
+        attn_rope_theta: f32,
+        q_proj_id: usize,
+        q_proj_dtype: u32,
+        q_proj_b_id: Option<usize>,
+        k_proj_id: usize,
+        k_proj_dtype: u32,
+        k_proj_b_id: Option<usize>,
+        v_proj_id: usize,
+        v_proj_dtype: u32,
+        v_proj_b_id: Option<usize>,
+        o_proj_id: usize,
+        o_proj_dtype: u32,
+    },
+}
+
 struct PagedLayerSpec {
     norm_id: usize,
-    in_proj_id: usize,
-    in_proj_dtype: u32,
-    conv1d_w_id: usize,
-    conv1d_b_id: Option<usize>,
-    x_proj_id: usize,
-    x_proj_dtype: u32,
-    dt_proj_id: usize,
-    dt_proj_dtype: u32,
-    dt_proj_b_id: Option<usize>,
-    a_log_id: usize,
-    d_skip_id: Option<usize>,
-    out_proj_id: usize,
-    out_proj_dtype: u32,
+    mixer: PagedMixerSpec,
     mlp: Option<PagedMlpSpec>,
 }
 
@@ -667,23 +853,59 @@ struct PagedMlpSpec {
 
 impl PagedLayerSpec {
     fn all_ids(&self) -> Vec<usize> {
-        let mut ids = vec![
-            self.norm_id,
-            self.in_proj_id,
-            self.conv1d_w_id,
-            self.x_proj_id,
-            self.dt_proj_id,
-            self.a_log_id,
-            self.out_proj_id,
-        ];
-        if let Some(id) = self.conv1d_b_id {
-            ids.push(id);
-        }
-        if let Some(id) = self.dt_proj_b_id {
-            ids.push(id);
-        }
-        if let Some(id) = self.d_skip_id {
-            ids.push(id);
+        let mut ids = vec![self.norm_id];
+        match &self.mixer {
+            PagedMixerSpec::Mamba {
+                in_proj_id,
+                conv1d_w_id,
+                conv1d_b_id,
+                x_proj_id,
+                dt_proj_id,
+                dt_proj_b_id,
+                a_log_id,
+                d_skip_id,
+                out_proj_id,
+                ..
+            } => {
+                ids.extend([
+                    *in_proj_id,
+                    *conv1d_w_id,
+                    *x_proj_id,
+                    *dt_proj_id,
+                    *a_log_id,
+                    *out_proj_id,
+                ]);
+                if let Some(id) = conv1d_b_id {
+                    ids.push(*id);
+                }
+                if let Some(id) = dt_proj_b_id {
+                    ids.push(*id);
+                }
+                if let Some(id) = d_skip_id {
+                    ids.push(*id);
+                }
+            }
+            PagedMixerSpec::HybridAttn {
+                q_proj_id,
+                q_proj_b_id,
+                k_proj_id,
+                k_proj_b_id,
+                v_proj_id,
+                v_proj_b_id,
+                o_proj_id,
+                ..
+            } => {
+                ids.extend([*q_proj_id, *k_proj_id, *v_proj_id, *o_proj_id]);
+                if let Some(id) = q_proj_b_id {
+                    ids.push(*id);
+                }
+                if let Some(id) = k_proj_b_id {
+                    ids.push(*id);
+                }
+                if let Some(id) = v_proj_b_id {
+                    ids.push(*id);
+                }
+            }
         }
         if let Some(m) = &self.mlp {
             ids.push(m.post_norm_id);
@@ -739,10 +961,13 @@ impl<'a> CudaPagedMambaModel<'a> {
             ensure!(d_model.is_multiple_of(2), "reversible coupling requires even d_model");
         }
 
-        let dt_proj0 = file
-            .tensor_info("backbone.layers.0.mixer.dt_proj.weight")
-            .ok_or_else(|| anyhow!("missing layer 0 dt_proj.weight"))?;
-        let dt_rank = dt_proj0.shape[1] as usize;
+        let mut dt_rank = 0usize;
+        for i in 0..n_layers {
+            if let Some(dt_proj) = file.tensor_info(&format!("backbone.layers.{i}.mixer.dt_proj.weight")) {
+                dt_rank = dt_proj.shape[1] as usize;
+                break;
+            }
+        }
 
         let pager = WeightPager::new(file, pager_cfg)?;
         let req_id_dt = |name: &str| -> Result<(usize, u32)> {
@@ -776,13 +1001,12 @@ impl<'a> CudaPagedMambaModel<'a> {
 
         let mut layers = Vec::with_capacity(n_layers);
         let mut max_d_ff = 0u32;
+        let mut max_q_dim = 0u32;
+        let mut max_kv_dim = 0u32;
+        let mut max_attn_window = 0u32;
+        let mut num_hybrid_layers = 0u32;
         for i in 0..n_layers {
             let p = format!("backbone.layers.{i}");
-            let (in_proj_id, in_proj_dtype) = req_id_dt(&format!("{p}.mixer.in_proj.weight"))?;
-            let (x_proj_id, x_proj_dtype) = req_id_dt(&format!("{p}.mixer.x_proj.weight"))?;
-            let (dt_proj_id, dt_proj_dtype) = req_id_dt(&format!("{p}.mixer.dt_proj.weight"))?;
-            let (out_proj_id, out_proj_dtype) = req_id_dt(&format!("{p}.mixer.out_proj.weight"))?;
-
             let gate_name = format!("{p}.mlp.gate_proj.weight");
             let mlp = if let Some(gate_info) = file.tensor_info(&gate_name) {
                 let d_ff = gate_info.shape[0] as u32;
@@ -805,21 +1029,76 @@ impl<'a> CudaPagedMambaModel<'a> {
                 None
             };
 
+            let q_name = format!("{p}.attn.q_proj.weight");
+            let mixer = if let Some(q_info) = file.tensor_info(&q_name) {
+                let meta = file
+                    .tensor_f32_slice(&format!("{p}.attn.meta"))
+                    .ok_or_else(|| anyhow!("missing {p}.attn.meta"))?;
+                ensure!(meta.len() == 4, "layer {i} attn.meta must have 4 elements");
+                let attn_n_heads = meta[0].round() as u32;
+                let attn_n_kv_heads = meta[1].round() as u32;
+                let attn_window_size = meta[2].round() as u32;
+                let attn_rope_theta = meta[3];
+                let q_dim = q_info.shape[0] as u32;
+                let attn_head_dim = q_dim / attn_n_heads;
+                let kv_dim = attn_n_kv_heads * attn_head_dim;
+
+                let (q_proj_id, q_proj_dtype) = req_id_dt(&q_name)?;
+                let (k_proj_id, k_proj_dtype) = req_id_dt(&format!("{p}.attn.k_proj.weight"))?;
+                let (v_proj_id, v_proj_dtype) = req_id_dt(&format!("{p}.attn.v_proj.weight"))?;
+                let (o_proj_id, o_proj_dtype) = req_id_dt(&format!("{p}.attn.o_proj.weight"))?;
+
+                let slot_idx = num_hybrid_layers;
+                num_hybrid_layers += 1;
+                max_q_dim = max_q_dim.max(q_dim);
+                max_kv_dim = max_kv_dim.max(kv_dim);
+                max_attn_window = max_attn_window.max(attn_window_size);
+
+                PagedMixerSpec::HybridAttn {
+                    hybrid_slot_idx: slot_idx,
+                    attn_n_heads,
+                    attn_n_kv_heads,
+                    attn_head_dim,
+                    attn_window_size,
+                    attn_rope_theta,
+                    q_proj_id,
+                    q_proj_dtype,
+                    q_proj_b_id: pager.tensor_id(&format!("{p}.attn.q_proj.bias")),
+                    k_proj_id,
+                    k_proj_dtype,
+                    k_proj_b_id: pager.tensor_id(&format!("{p}.attn.k_proj.bias")),
+                    v_proj_id,
+                    v_proj_dtype,
+                    v_proj_b_id: pager.tensor_id(&format!("{p}.attn.v_proj.bias")),
+                    o_proj_id,
+                    o_proj_dtype,
+                }
+            } else {
+                let (in_proj_id, in_proj_dtype) = req_id_dt(&format!("{p}.mixer.in_proj.weight"))?;
+                let (x_proj_id, x_proj_dtype) = req_id_dt(&format!("{p}.mixer.x_proj.weight"))?;
+                let (dt_proj_id, dt_proj_dtype) = req_id_dt(&format!("{p}.mixer.dt_proj.weight"))?;
+                let (out_proj_id, out_proj_dtype) =
+                    req_id_dt(&format!("{p}.mixer.out_proj.weight"))?;
+                PagedMixerSpec::Mamba {
+                    in_proj_id,
+                    in_proj_dtype,
+                    conv1d_w_id: req_id(&format!("{p}.mixer.conv1d.weight"))?,
+                    conv1d_b_id: pager.tensor_id(&format!("{p}.mixer.conv1d.bias")),
+                    x_proj_id,
+                    x_proj_dtype,
+                    dt_proj_id,
+                    dt_proj_dtype,
+                    dt_proj_b_id: pager.tensor_id(&format!("{p}.mixer.dt_proj.bias")),
+                    a_log_id: req_id(&format!("{p}.mixer.A_log"))?,
+                    d_skip_id: pager.tensor_id(&format!("{p}.mixer.D")),
+                    out_proj_id,
+                    out_proj_dtype,
+                }
+            };
+
             layers.push(PagedLayerSpec {
                 norm_id: req_id(&format!("{p}.norm.weight"))?,
-                in_proj_id,
-                in_proj_dtype,
-                conv1d_w_id: req_id(&format!("{p}.mixer.conv1d.weight"))?,
-                conv1d_b_id: pager.tensor_id(&format!("{p}.mixer.conv1d.bias")),
-                x_proj_id,
-                x_proj_dtype,
-                dt_proj_id,
-                dt_proj_dtype,
-                dt_proj_b_id: pager.tensor_id(&format!("{p}.mixer.dt_proj.bias")),
-                a_log_id: req_id(&format!("{p}.mixer.A_log"))?,
-                d_skip_id: pager.tensor_id(&format!("{p}.mixer.D")),
-                out_proj_id,
-                out_proj_dtype,
+                mixer,
                 mlp,
             });
         }
@@ -832,6 +1111,10 @@ impl<'a> CudaPagedMambaModel<'a> {
             d_conv: d_conv as u32,
             dt_rank: dt_rank as u32,
             max_d_ff,
+            max_q_dim,
+            max_kv_dim,
+            max_attn_window,
+            num_hybrid_layers,
             vocab_size: vocab_size as u32,
             use_reversible: u32::from(use_reversible),
             tied_embeddings: tied_flag,
@@ -912,29 +1195,38 @@ impl<'a> CudaPagedMambaModel<'a> {
                 }
                 let spec = &self.layers[layer_idx];
                 let mut dev = BssmCudaLayerWeightsDev {
+                    is_hybrid_attn: 0,
+                    hybrid_slot_idx: 0,
                     norm_w: self.dev_ptr(spec.norm_id)? as *const f32,
-                    in_proj_w: self.dev_ptr(spec.in_proj_id)?,
-                    in_proj_dtype: spec.in_proj_dtype,
-                    conv1d_w: self.dev_ptr(spec.conv1d_w_id)? as *const f32,
-                    conv1d_b: match spec.conv1d_b_id {
-                        Some(id) => self.dev_ptr(id)? as *const f32,
-                        None => std::ptr::null(),
-                    },
-                    x_proj_w: self.dev_ptr(spec.x_proj_id)?,
-                    x_proj_dtype: spec.x_proj_dtype,
-                    dt_proj_w: self.dev_ptr(spec.dt_proj_id)?,
-                    dt_proj_dtype: spec.dt_proj_dtype,
-                    dt_proj_b: match spec.dt_proj_b_id {
-                        Some(id) => self.dev_ptr(id)? as *const f32,
-                        None => std::ptr::null(),
-                    },
-                    a_log: self.dev_ptr(spec.a_log_id)? as *const f32,
-                    d_skip: match spec.d_skip_id {
-                        Some(id) => self.dev_ptr(id)? as *const f32,
-                        None => std::ptr::null(),
-                    },
-                    out_proj_w: self.dev_ptr(spec.out_proj_id)?,
-                    out_proj_dtype: spec.out_proj_dtype,
+                    in_proj_w: std::ptr::null(),
+                    in_proj_dtype: 0,
+                    conv1d_w: std::ptr::null(),
+                    conv1d_b: std::ptr::null(),
+                    x_proj_w: std::ptr::null(),
+                    x_proj_dtype: 0,
+                    dt_proj_w: std::ptr::null(),
+                    dt_proj_dtype: 0,
+                    dt_proj_b: std::ptr::null(),
+                    a_log: std::ptr::null(),
+                    d_skip: std::ptr::null(),
+                    out_proj_w: std::ptr::null(),
+                    out_proj_dtype: 0,
+                    attn_n_heads: 0,
+                    attn_n_kv_heads: 0,
+                    attn_head_dim: 0,
+                    attn_window_size: 0,
+                    attn_rope_theta: 10000.0,
+                    q_proj_w: std::ptr::null(),
+                    q_proj_dtype: 0,
+                    q_proj_b: std::ptr::null(),
+                    k_proj_w: std::ptr::null(),
+                    k_proj_dtype: 0,
+                    k_proj_b: std::ptr::null(),
+                    v_proj_w: std::ptr::null(),
+                    v_proj_dtype: 0,
+                    v_proj_b: std::ptr::null(),
+                    o_proj_w: std::ptr::null(),
+                    o_proj_dtype: 0,
                     d_ff: 0,
                     post_norm_w: std::ptr::null(),
                     gate_proj_w: std::ptr::null(),
@@ -944,6 +1236,93 @@ impl<'a> CudaPagedMambaModel<'a> {
                     down_proj_w: std::ptr::null(),
                     down_proj_dtype: 0,
                 };
+                match &spec.mixer {
+                    PagedMixerSpec::Mamba {
+                        in_proj_id,
+                        in_proj_dtype,
+                        conv1d_w_id,
+                        conv1d_b_id,
+                        x_proj_id,
+                        x_proj_dtype,
+                        dt_proj_id,
+                        dt_proj_dtype,
+                        dt_proj_b_id,
+                        a_log_id,
+                        d_skip_id,
+                        out_proj_id,
+                        out_proj_dtype,
+                    } => {
+                        dev.in_proj_w = self.dev_ptr(*in_proj_id)?;
+                        dev.in_proj_dtype = *in_proj_dtype;
+                        dev.conv1d_w = self.dev_ptr(*conv1d_w_id)? as *const f32;
+                        dev.conv1d_b = match conv1d_b_id {
+                            Some(id) => self.dev_ptr(*id)? as *const f32,
+                            None => std::ptr::null(),
+                        };
+                        dev.x_proj_w = self.dev_ptr(*x_proj_id)?;
+                        dev.x_proj_dtype = *x_proj_dtype;
+                        dev.dt_proj_w = self.dev_ptr(*dt_proj_id)?;
+                        dev.dt_proj_dtype = *dt_proj_dtype;
+                        dev.dt_proj_b = match dt_proj_b_id {
+                            Some(id) => self.dev_ptr(*id)? as *const f32,
+                            None => std::ptr::null(),
+                        };
+                        dev.a_log = self.dev_ptr(*a_log_id)? as *const f32;
+                        dev.d_skip = match d_skip_id {
+                            Some(id) => self.dev_ptr(*id)? as *const f32,
+                            None => std::ptr::null(),
+                        };
+                        dev.out_proj_w = self.dev_ptr(*out_proj_id)?;
+                        dev.out_proj_dtype = *out_proj_dtype;
+                    }
+                    PagedMixerSpec::HybridAttn {
+                        hybrid_slot_idx,
+                        attn_n_heads,
+                        attn_n_kv_heads,
+                        attn_head_dim,
+                        attn_window_size,
+                        attn_rope_theta,
+                        q_proj_id,
+                        q_proj_dtype,
+                        q_proj_b_id,
+                        k_proj_id,
+                        k_proj_dtype,
+                        k_proj_b_id,
+                        v_proj_id,
+                        v_proj_dtype,
+                        v_proj_b_id,
+                        o_proj_id,
+                        o_proj_dtype,
+                    } => {
+                        dev.is_hybrid_attn = 1;
+                        dev.hybrid_slot_idx = *hybrid_slot_idx;
+                        dev.attn_n_heads = *attn_n_heads;
+                        dev.attn_n_kv_heads = *attn_n_kv_heads;
+                        dev.attn_head_dim = *attn_head_dim;
+                        dev.attn_window_size = *attn_window_size;
+                        dev.attn_rope_theta = *attn_rope_theta;
+                        dev.q_proj_w = self.dev_ptr(*q_proj_id)?;
+                        dev.q_proj_dtype = *q_proj_dtype;
+                        dev.q_proj_b = match q_proj_b_id {
+                            Some(id) => self.dev_ptr(*id)? as *const f32,
+                            None => std::ptr::null(),
+                        };
+                        dev.k_proj_w = self.dev_ptr(*k_proj_id)?;
+                        dev.k_proj_dtype = *k_proj_dtype;
+                        dev.k_proj_b = match k_proj_b_id {
+                            Some(id) => self.dev_ptr(*id)? as *const f32,
+                            None => std::ptr::null(),
+                        };
+                        dev.v_proj_w = self.dev_ptr(*v_proj_id)?;
+                        dev.v_proj_dtype = *v_proj_dtype;
+                        dev.v_proj_b = match v_proj_b_id {
+                            Some(id) => self.dev_ptr(*id)? as *const f32,
+                            None => std::ptr::null(),
+                        };
+                        dev.o_proj_w = self.dev_ptr(*o_proj_id)?;
+                        dev.o_proj_dtype = *o_proj_dtype;
+                    }
+                }
                 if let Some(m) = &spec.mlp {
                     dev.d_ff = m.d_ff;
                     dev.post_norm_w = self.dev_ptr(m.post_norm_id)? as *const f32;
@@ -1245,5 +1624,133 @@ mod tests {
         stream.copy_d2h_async(pinned_dst.as_mut_slice(), &dev).unwrap();
         stream.sync().unwrap();
         assert_eq!(pinned_src.as_slice(), pinned_dst.as_slice());
+    }
+
+    #[test]
+    fn cuda_hybrid_gqa_swa_exact_parity_resident_and_paged_past_window_wrap() {
+        use crate::format::{FLAG_HAS_HYBRID_ATTN, FLAG_HAS_MLP};
+
+        let d_model = 64usize;
+        let d_inner = 128usize;
+        let d_state = 8usize;
+        let d_conv = 4usize;
+        let dt_rank = 32usize;
+        let d_ff = 128usize;
+        let vocab_size = 64usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 16usize; // q_dim = 64, kv_dim = 32
+        let window_size = 4usize;
+        let rope_theta = 1_000_000.0f32;
+
+        let cfg = ModelConfig {
+            arch: ModelArch::HybridMamba2,
+            quant: DType::F32,
+            n_layers: 2,
+            d_model: d_model as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            expand: 2,
+            n_heads: n_heads as u32,
+            vocab_size: vocab_size as u32,
+            flags: FLAG_REVERSIBLE_COUPLING
+                | FLAG_TIED_EMBEDDINGS
+                | FLAG_HAS_HYBRID_ATTN
+                | FLAG_HAS_MLP,
+        };
+
+        let ones = |n: usize| -> Vec<u8> {
+            vec![1.0f32; n].into_iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let meta_bytes: Vec<u8> = [n_heads as f32, n_kv_heads as f32, window_size as f32, rope_theta]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let owned: Vec<(String, Vec<u64>, Vec<u8>)> = vec![
+            ("backbone.embeddings.weight".into(), vec![vocab_size as u64, d_model as u64], det_f32_bytes(vocab_size * d_model, 0.1)),
+            ("backbone.norm_f.weight".into(), vec![d_model as u64], ones(d_model)),
+            // Layer 0: Mamba-2 + SwiGLU MLP
+            ("backbone.layers.0.norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.0.mixer.in_proj.weight".into(), vec![(2 * d_inner) as u64, d_model as u64], det_f32_bytes(2 * d_inner * d_model, 1.1)),
+            ("backbone.layers.0.mixer.conv1d.weight".into(), vec![d_inner as u64, d_conv as u64], det_f32_bytes(d_inner * d_conv, 1.2)),
+            ("backbone.layers.0.mixer.conv1d.bias".into(), vec![d_inner as u64], det_f32_bytes(d_inner, 1.25)),
+            ("backbone.layers.0.mixer.x_proj.weight".into(), vec![(dt_rank + 2 * d_state) as u64, d_inner as u64], det_f32_bytes((dt_rank + 2 * d_state) * d_inner, 1.3)),
+            ("backbone.layers.0.mixer.dt_proj.weight".into(), vec![d_inner as u64, dt_rank as u64], det_f32_bytes(d_inner * dt_rank, 1.4)),
+            ("backbone.layers.0.mixer.dt_proj.bias".into(), vec![d_inner as u64], det_f32_bytes(d_inner, 1.45)),
+            ("backbone.layers.0.mixer.A_log".into(), vec![d_inner as u64, d_state as u64], det_f32_bytes(d_inner * d_state, 1.5)),
+            ("backbone.layers.0.mixer.D".into(), vec![d_inner as u64], ones(d_inner)),
+            ("backbone.layers.0.mixer.out_proj.weight".into(), vec![d_model as u64, d_inner as u64], det_f32_bytes(d_model * d_inner, 1.6)),
+            ("backbone.layers.0.mlp.post_norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.0.mlp.gate_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 1.7)),
+            ("backbone.layers.0.mlp.up_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 1.8)),
+            ("backbone.layers.0.mlp.down_proj.weight".into(), vec![d_model as u64, d_ff as u64], det_f32_bytes(d_model * d_ff, 1.9)),
+            // Layer 1: Hybrid GQA Sliding-Window Attention + QKV biases + SwiGLU MLP
+            ("backbone.layers.1.norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.1.attn.meta".into(), vec![4], meta_bytes),
+            ("backbone.layers.1.attn.q_proj.weight".into(), vec![(n_heads * head_dim) as u64, d_model as u64], det_f32_bytes(n_heads * head_dim * d_model, 2.1)),
+            ("backbone.layers.1.attn.q_proj.bias".into(), vec![(n_heads * head_dim) as u64], det_f32_bytes(n_heads * head_dim, 2.15)),
+            ("backbone.layers.1.attn.k_proj.weight".into(), vec![(n_kv_heads * head_dim) as u64, d_model as u64], det_f32_bytes(n_kv_heads * head_dim * d_model, 2.2)),
+            ("backbone.layers.1.attn.k_proj.bias".into(), vec![(n_kv_heads * head_dim) as u64], det_f32_bytes(n_kv_heads * head_dim, 2.25)),
+            ("backbone.layers.1.attn.v_proj.weight".into(), vec![(n_kv_heads * head_dim) as u64, d_model as u64], det_f32_bytes(n_kv_heads * head_dim * d_model, 2.3)),
+            ("backbone.layers.1.attn.v_proj.bias".into(), vec![(n_kv_heads * head_dim) as u64], det_f32_bytes(n_kv_heads * head_dim, 2.35)),
+            ("backbone.layers.1.attn.o_proj.weight".into(), vec![d_model as u64, (n_heads * head_dim) as u64], det_f32_bytes(d_model * n_heads * head_dim, 2.4)),
+            ("backbone.layers.1.mlp.post_norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.1.mlp.gate_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 2.5)),
+            ("backbone.layers.1.mlp.up_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 2.6)),
+            ("backbone.layers.1.mlp.down_proj.weight".into(), vec![d_model as u64, d_ff as u64], det_f32_bytes(d_model * d_ff, 2.7)),
+        ];
+
+        let f32_tmp = NamedTempFile::new().unwrap();
+        let inputs: Vec<TensorInput<'_>> = owned
+            .iter()
+            .map(|(n, sh, d)| TensorInput { name: n, dtype: DType::F32, shape: sh, data: d })
+            .collect();
+        write_bssm_file(f32_tmp.path(), &cfg, &inputs).unwrap();
+
+        let q4_tmp = NamedTempFile::new().unwrap();
+        quantize_bssm_file(f32_tmp.path(), q4_tmp.path(), DType::Q4_0).unwrap();
+
+        // Test 10 tokens (past sliding window=4 wrap-around!) in F32 & Q4_0 resident + paged
+        let seq = [3u32, 17, 5, 42, 11, 29, 0, 63, 8, 21];
+        for path in [f32_tmp.path(), q4_tmp.path()] {
+            let f_cpu = BssmFile::open(path, true).unwrap();
+            let f_gpu = BssmFile::open(path, false).unwrap();
+            let mut cpu = MambaModel::from_bssm(f_cpu).unwrap();
+            let mut gpu = CudaMambaModel::from_bssm(&f_gpu).unwrap();
+            assert_eq!(cpu.arena().memory_bytes(), gpu.vram_arena_bytes());
+
+            let total_bytes: usize = f_gpu.tensors().iter().map(|t| t.byte_len as usize).sum();
+            let tight_vram = (total_bytes * 65) / 100;
+            let mut paged = CudaPagedMambaModel::from_bssm_paged(
+                &f_gpu,
+                PagerConfig {
+                    vram_budget_bytes: tight_vram,
+                    ram_budget_bytes: total_bytes,
+                    prefetch_depth: 1,
+                },
+            )
+            .unwrap();
+
+            for (step, &tok) in seq.iter().enumerate() {
+                let l_cpu = cpu.forward_token(tok).unwrap().to_vec();
+                let l_gpu = gpu.forward_token(tok).unwrap().to_vec();
+                let l_paged = paged.forward_token(tok).unwrap().to_vec();
+                let diff_res = l_cpu.iter().zip(l_gpu.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let diff_pgd = l_cpu.iter().zip(l_paged.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(diff_res < 1e-4, "step {step} hybrid resident parity mismatch: {diff_res}");
+                assert!(diff_pgd < 1e-4, "step {step} hybrid paged parity mismatch: {diff_pgd}");
+            }
+
+            // Reset parity check
+            cpu.reset();
+            gpu.reset().unwrap();
+            paged.reset().unwrap();
+            let r_cpu = cpu.forward_token(3).unwrap().to_vec();
+            let r_gpu = gpu.forward_token(3).unwrap().to_vec();
+            let r_pgd = paged.forward_token(3).unwrap().to_vec();
+            assert!(r_cpu.iter().zip(r_gpu.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-4);
+            assert!(r_cpu.iter().zip(r_pgd.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-4);
+        }
     }
 }

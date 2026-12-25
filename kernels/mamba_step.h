@@ -23,6 +23,10 @@ typedef struct BssmCudaConfig {
     uint32_t d_conv;
     uint32_t dt_rank;
     uint32_t max_d_ff;       /* 0 if no layer has SwiGLU MLP */
+    uint32_t max_q_dim;      /* 0 if no hybrid attention layer */
+    uint32_t max_kv_dim;     /* 0 if no hybrid attention layer */
+    uint32_t max_attn_window;/* 0 if no hybrid attention layer */
+    uint32_t num_hybrid_layers;
     uint32_t vocab_size;
     uint32_t use_reversible;
     uint32_t tied_embeddings;
@@ -30,8 +34,12 @@ typedef struct BssmCudaConfig {
 } BssmCudaConfig;
 
 typedef struct BssmCudaLayerWeightsHost {
+    uint32_t is_hybrid_attn; /* 0 = Mamba-2, 1 = GQA Sliding-Window Attention */
+    uint32_t hybrid_slot_idx;/* 0..num_hybrid_layers when is_hybrid_attn != 0 */
+
     const float* norm_w;
 
+    /* Mamba-2 mixer weights (NULL when is_hybrid_attn != 0) */
     const void* in_proj_w;
     size_t in_proj_bytes;
     uint32_t in_proj_dtype;
@@ -55,6 +63,32 @@ typedef struct BssmCudaLayerWeightsHost {
     size_t out_proj_bytes;
     uint32_t out_proj_dtype;
 
+    /* Hybrid GQA Sliding-Window Attention weights (NULL when is_hybrid_attn == 0) */
+    uint32_t attn_n_heads;
+    uint32_t attn_n_kv_heads;
+    uint32_t attn_head_dim;
+    uint32_t attn_window_size;
+    float attn_rope_theta;
+
+    const void* q_proj_w;
+    size_t q_proj_bytes;
+    uint32_t q_proj_dtype;
+    const float* q_proj_b; /* nullable */
+
+    const void* k_proj_w;
+    size_t k_proj_bytes;
+    uint32_t k_proj_dtype;
+    const float* k_proj_b; /* nullable */
+
+    const void* v_proj_w;
+    size_t v_proj_bytes;
+    uint32_t v_proj_dtype;
+    const float* v_proj_b; /* nullable */
+
+    const void* o_proj_w;
+    size_t o_proj_bytes;
+    uint32_t o_proj_dtype;
+
     /* Optional MOHAWK preserved SwiGLU MLP block (d_ff == 0 when absent) */
     uint32_t d_ff;
     const float* post_norm_w;
@@ -71,6 +105,9 @@ typedef struct BssmCudaLayerWeightsHost {
 
 /* Device-resident pointer view for WeightPager paged execution (non-owning). */
 typedef struct BssmCudaLayerWeightsDev {
+    uint32_t is_hybrid_attn;
+    uint32_t hybrid_slot_idx;
+
     const float* norm_w;
     const void* in_proj_w;
     uint32_t in_proj_dtype;
@@ -85,6 +122,23 @@ typedef struct BssmCudaLayerWeightsDev {
     const float* d_skip; /* nullable */
     const void* out_proj_w;
     uint32_t out_proj_dtype;
+
+    uint32_t attn_n_heads;
+    uint32_t attn_n_kv_heads;
+    uint32_t attn_head_dim;
+    uint32_t attn_window_size;
+    float attn_rope_theta;
+    const void* q_proj_w;
+    uint32_t q_proj_dtype;
+    const float* q_proj_b;
+    const void* k_proj_w;
+    uint32_t k_proj_dtype;
+    const float* k_proj_b;
+    const void* v_proj_w;
+    uint32_t v_proj_dtype;
+    const float* v_proj_b;
+    const void* o_proj_w;
+    uint32_t o_proj_dtype;
 
     uint32_t d_ff;
     const float* post_norm_w;

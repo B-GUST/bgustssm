@@ -1,12 +1,28 @@
-//! Static O(1) State Arena for Mamba / SSM inference.
+//! Static O(1) State Arena for Mamba / Hybrid-SSM inference.
 //!
-//! All recurrent buffers (`conv_state` and `ssm_state`) are allocated once when
-//! a model is loaded. Decoding 10 tokens or 1,000,000 tokens uses the exact
-//! same fixed memory footprint with zero heap allocations per step.
+//! All recurrent buffers (`conv_state`, `ssm_state`, and optional bounded
+//! sliding-window KV ring buffers for `FLAG_HAS_HYBRID_ATTN` layers) are
+//! allocated ONCE when a model is loaded. Decoding 10 tokens or 1,000,000
+//! tokens uses the exact same fixed memory footprint with zero heap
+//! allocations per step.
 
 use crate::format::{FormatError, ModelConfig};
 
-/// Contiguous, pre-allocated recurrent state across all SSM layers.
+/// Fixed O(1) sliding-window KV ring specification for a hybrid attention layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridKvSpec {
+    pub layer_idx: usize,
+    pub kv_dim: usize,
+    pub window_size: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KvSlotLayout {
+    offset: usize,
+    len: usize,
+}
+
+/// Contiguous, pre-allocated recurrent state across all SSM and hybrid SWA layers.
 #[derive(Debug, Clone)]
 pub struct SsmStateArena {
     n_layers: usize,
@@ -17,12 +33,24 @@ pub struct SsmStateArena {
     ssm_stride: usize,
     conv_states: Vec<f32>,
     ssm_states: Vec<f32>,
+    kv_slots: Vec<Option<KvSlotLayout>>,
+    k_rings: Vec<f32>,
+    v_rings: Vec<f32>,
     steps_processed: u64,
 }
 
 impl SsmStateArena {
-    /// Allocate the fixed O(1) state arena for `config`.
+    /// Allocate the fixed O(1) state arena for pure SSM `config`.
     pub fn from_config(config: &ModelConfig) -> Result<Self, FormatError> {
+        Self::from_config_with_hybrid(config, &[])
+    }
+
+    /// Allocate the fixed O(1) state arena for `config` plus bounded circular
+    /// KV ring buffers for any `FLAG_HAS_HYBRID_ATTN` layers.
+    pub fn from_config_with_hybrid(
+        config: &ModelConfig,
+        hybrid_specs: &[HybridKvSpec],
+    ) -> Result<Self, FormatError> {
         config.validate()?;
         let n_layers = config.n_layers as usize;
         let d_inner = config.d_inner().ok_or(FormatError::InvalidHyperparam {
@@ -58,6 +86,33 @@ impl SsmStateArena {
             },
         )?;
 
+        let mut kv_slots = vec![None; n_layers];
+        let mut total_kv = 0usize;
+        for spec in hybrid_specs {
+            if spec.layer_idx >= n_layers || spec.kv_dim == 0 || spec.window_size == 0 {
+                return Err(FormatError::InvalidHyperparam {
+                    field: "hybrid_kv",
+                    detail: "invalid layer_idx, kv_dim, or window_size",
+                });
+            }
+            let len = spec
+                .window_size
+                .checked_mul(spec.kv_dim)
+                .ok_or(FormatError::InvalidHyperparam {
+                    field: "hybrid_kv",
+                    detail: "overflow",
+                })?;
+            let next_total = total_kv.checked_add(len).ok_or(FormatError::InvalidHyperparam {
+                field: "hybrid_kv",
+                detail: "overflow",
+            })?;
+            kv_slots[spec.layer_idx] = Some(KvSlotLayout {
+                offset: total_kv,
+                len,
+            });
+            total_kv = next_total;
+        }
+
         Ok(Self {
             n_layers,
             d_inner,
@@ -67,13 +122,20 @@ impl SsmStateArena {
             ssm_stride,
             conv_states: vec![0.0f32; total_conv],
             ssm_states: vec![0.0f32; total_ssm],
+            kv_slots,
+            k_rings: vec![0.0f32; total_kv],
+            v_rings: vec![0.0f32; total_kv],
             steps_processed: 0,
         })
     }
 
     /// Exact constant memory footprint in bytes (independent of sequence length).
     pub fn memory_bytes(&self) -> usize {
-        (self.conv_states.len() + self.ssm_states.len()) * std::mem::size_of::<f32>()
+        (self.conv_states.len()
+            + self.ssm_states.len()
+            + self.k_rings.len()
+            + self.v_rings.len())
+            * std::mem::size_of::<f32>()
     }
 
     pub fn n_layers(&self) -> usize {
@@ -114,10 +176,22 @@ impl SsmStateArena {
         ))
     }
 
-    /// Idempotently zero all recurrent states without reallocating memory.
+    /// Return disjoint mutable sliding-window ring buffers `(k_ring, v_ring)`
+    /// for hybrid attention layer `layer_idx`. Zero allocations.
+    pub fn layer_kv_rings_mut(&mut self, layer_idx: usize) -> Option<(&mut [f32], &mut [f32])> {
+        let slot = (*self.kv_slots.get(layer_idx)?)?;
+        Some((
+            &mut self.k_rings[slot.offset..slot.offset + slot.len],
+            &mut self.v_rings[slot.offset..slot.offset + slot.len],
+        ))
+    }
+
+    /// Idempotently zero all recurrent states and KV rings without reallocating memory.
     pub fn reset(&mut self) {
         self.conv_states.fill(0.0);
         self.ssm_states.fill(0.0);
+        self.k_rings.fill(0.0);
+        self.v_rings.fill(0.0);
         self.steps_processed = 0;
     }
 }

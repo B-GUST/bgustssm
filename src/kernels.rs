@@ -69,6 +69,26 @@ extern "C" {
         g_y1: *const f32,
         half_dim: usize,
     );
+    fn bssm_rope_neox_f32(
+        x: *mut f32,
+        n_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        rope_theta: f32,
+    );
+    fn bssm_gqa_swa_step_f32(
+        out: *mut f32,
+        k_ring: *mut f32,
+        v_ring: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        window_size: usize,
+        pos: usize,
+    );
 }
 
 /// Active C11 SIMD backend compiled into the kernel library (`"avx512"`, `"avx2"`, or `"scalar"`).
@@ -250,6 +270,68 @@ pub fn reversible_couple_f32(
             f_x2.as_ptr(),
             g_y1.as_ptr(),
             n,
+        );
+    }
+    Ok(())
+}
+
+/// Apply exact HF NeoX-style RoPE in-place to `x` of shape `[n_heads, head_dim]`.
+pub fn rope_neox_f32(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    rope_theta: f32,
+) -> Result<()> {
+    ensure!(n_heads >= 1 && head_dim >= 2 && head_dim.is_multiple_of(2), "invalid RoPE dims");
+    ensure!(x.len() == n_heads * head_dim, "rope_neox_f32 length mismatch");
+    ensure!(rope_theta > 0.0 && rope_theta.is_finite(), "invalid rope_theta");
+    unsafe { bssm_rope_neox_f32(x.as_mut_ptr(), n_heads, head_dim, pos, rope_theta) };
+    Ok(())
+}
+
+/// Bounded O(1) Grouped-Query Sliding-Window Attention decode step.
+#[allow(clippy::too_many_arguments)]
+pub fn gqa_swa_step_f32(
+    out: &mut [f32],
+    k_ring: &mut [f32],
+    v_ring: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    window_size: usize,
+    pos: usize,
+) -> Result<()> {
+    ensure!(
+        n_heads >= 1 && n_kv_heads >= 1 && n_heads.is_multiple_of(n_kv_heads),
+        "gqa_swa_step_f32 invalid GQA head counts ({n_heads}/{n_kv_heads})"
+    );
+    ensure!(head_dim >= 2 && window_size >= 1, "gqa_swa_step_f32 invalid head_dim/window_size");
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let ring_len = window_size * kv_dim;
+    ensure!(out.len() == q_dim && q.len() == q_dim, "gqa_swa_step_f32 q/out length mismatch");
+    ensure!(k.len() == kv_dim && v.len() == kv_dim, "gqa_swa_step_f32 k/v length mismatch");
+    ensure!(
+        k_ring.len() == ring_len && v_ring.len() == ring_len,
+        "gqa_swa_step_f32 ring buffer length mismatch"
+    );
+    unsafe {
+        bssm_gqa_swa_step_f32(
+            out.as_mut_ptr(),
+            k_ring.as_mut_ptr(),
+            v_ring.as_mut_ptr(),
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            window_size,
+            pos,
         );
     }
     Ok(())

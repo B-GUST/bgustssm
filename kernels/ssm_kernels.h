@@ -118,6 +118,34 @@ void bssm_reversible_uncouple_f32(
     size_t half_dim
 );
 
+/* Exact HuggingFace NeoX-style Rotary Position Embedding (in-place over [n_heads, head_dim]). */
+void bssm_rope_neox_f32(
+    float* x,
+    size_t n_heads,
+    size_t head_dim,
+    size_t pos,
+    float rope_theta
+);
+
+/*
+ * Bounded O(1) Grouped-Query Sliding-Window Attention decode step (online Flash-Decoding).
+ * Writes (k, v) into ring slot (pos % window_size) and attends over min(pos + 1, window_size)
+ * cached entries with zero heap/scratch allocation.
+ */
+void bssm_gqa_swa_step_f32(
+    float* out,
+    float* k_ring,
+    float* v_ring,
+    const float* q,
+    const float* k,
+    const float* v,
+    size_t n_heads,
+    size_t n_kv_heads,
+    size_t head_dim,
+    size_t window_size,
+    size_t pos
+);
+
 /* Returns active SIMD backend name ("avx512", "avx2", or "scalar"). */
 const char* bssm_simd_backend_name(void);
 

@@ -313,7 +313,146 @@ __global__ void kernel_silu_mul(
     out[i] = silu_dev(gate[i]) * up[i];
 }
 
+/* Exact HuggingFace NeoX-style RoPE in-place over [n_heads, head_dim] */
+__global__ void kernel_rope_neox(
+    float* __restrict__ x,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint64_t pos,
+    float rope_theta
+) {
+    uint32_t half = head_dim >> 1;
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = n_heads * half;
+    if (idx >= total) return;
+
+    uint32_t h = idx / half;
+    uint32_t j = idx % half;
+    double angle = static_cast<double>(pos) * pow(
+        static_cast<double>(rope_theta),
+        -(2.0 * static_cast<double>(j)) / static_cast<double>(head_dim)
+    );
+    float c = static_cast<float>(cos(angle));
+    float s = static_cast<float>(sin(angle));
+
+    float* xh = x + static_cast<size_t>(h) * head_dim;
+    float x0 = xh[j];
+    float x1 = xh[j + half];
+    xh[j] = x0 * c - x1 * s;
+    xh[j + half] = x1 * c + x0 * s;
+}
+
+/* Write (k, v) into fixed circular O(1) sliding-window ring slot (pos % window_size) */
+__global__ void kernel_kv_ring_write(
+    float* __restrict__ k_ring,
+    float* __restrict__ v_ring,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    uint32_t kv_dim,
+    uint32_t window_size,
+    uint64_t pos
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim) return;
+    size_t slot = static_cast<size_t>(pos % window_size);
+    k_ring[slot * kv_dim + i] = k[i];
+    v_ring[slot * kv_dim + i] = v[i];
+}
+
+/*
+ * Online Flash-Decoding GQA Sliding-Window Attention kernel.
+ * 1 warp (32 threads) per query head `h`. Zero dynamic/shared memory; supports
+ * head_dim up to 256 (8 registers/thread) and arbitrary O(1) window_size.
+ */
+__global__ void kernel_gqa_swa_decode(
+    float* __restrict__ out,
+    const float* __restrict__ k_ring,
+    const float* __restrict__ v_ring,
+    const float* __restrict__ q,
+    uint32_t n_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t window_size,
+    uint64_t pos
+) {
+    uint32_t h = blockIdx.x;
+    uint32_t lane = threadIdx.x;
+    if (h >= n_heads || lane >= 32u) return;
+
+    uint32_t kv_rep = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
+    if (kv_rep == 0u) kv_rep = 1u;
+    uint32_t kv_h = h / kv_rep;
+    size_t kv_dim = static_cast<size_t>(n_kv_heads) * head_dim;
+    uint32_t valid_len = ((pos + 1ull) < static_cast<uint64_t>(window_size))
+        ? static_cast<uint32_t>(pos + 1ull)
+        : window_size;
+    float scale = rsqrtf(static_cast<float>(head_dim));
+
+    const float* q_h = q + static_cast<size_t>(h) * head_dim;
+    float* out_h = out + static_cast<size_t>(h) * head_dim;
+
+    float q_reg[8];
+    float acc[8];
+    uint32_t n_chunks = (head_dim + 31u) >> 5;
+    for (uint32_t ch = 0; ch < n_chunks && ch < 8u; ++ch) {
+        uint32_t d = ch * 32u + lane;
+        q_reg[ch] = (d < head_dim) ? q_h[d] : 0.0f;
+        acc[ch] = 0.0f;
+    }
+
+    float max_s = -INFINITY;
+    float sum_exp = 0.0f;
+
+    for (uint32_t t = 0; t < valid_len; ++t) {
+        const float* k_t = k_ring + static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+        const float* v_t = v_ring + static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kv_h) * head_dim;
+
+        float local_dot = 0.0f;
+        for (uint32_t ch = 0; ch < n_chunks && ch < 8u; ++ch) {
+            uint32_t d = ch * 32u + lane;
+            if (d < head_dim) {
+                local_dot = fmaf(q_reg[ch], k_t[d], local_dot);
+            }
+        }
+        float dot = warp_reduce_sum(local_dot);
+        dot = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        float s = dot * scale;
+
+        if (s > max_s) {
+            float corr = (max_s == -INFINITY) ? 0.0f : expf(max_s - s);
+            sum_exp = sum_exp * corr + 1.0f;
+            for (uint32_t ch = 0; ch < n_chunks && ch < 8u; ++ch) {
+                uint32_t d = ch * 32u + lane;
+                if (d < head_dim) {
+                    acc[ch] = fmaf(acc[ch], corr, v_t[d]);
+                }
+            }
+            max_s = s;
+        } else {
+            float w = expf(s - max_s);
+            sum_exp += w;
+            for (uint32_t ch = 0; ch < n_chunks && ch < 8u; ++ch) {
+                uint32_t d = ch * 32u + lane;
+                if (d < head_dim) {
+                    acc[ch] = fmaf(w, v_t[d], acc[ch]);
+                }
+            }
+        }
+    }
+
+    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (uint32_t ch = 0; ch < n_chunks && ch < 8u; ++ch) {
+        uint32_t d = ch * 32u + lane;
+        if (d < head_dim) {
+            out_h[d] = acc[ch] * inv_sum;
+        }
+    }
+}
+
 struct DeviceLayer {
+    uint32_t is_hybrid_attn = 0;
+    uint32_t hybrid_slot_idx = 0;
+
     float* norm_w = nullptr;
     uint8_t* in_proj_w = nullptr;
     uint32_t in_proj_dtype = 0;
@@ -328,6 +467,23 @@ struct DeviceLayer {
     float* d_skip = nullptr;
     uint8_t* out_proj_w = nullptr;
     uint32_t out_proj_dtype = 0;
+
+    uint32_t attn_n_heads = 0;
+    uint32_t attn_n_kv_heads = 0;
+    uint32_t attn_head_dim = 0;
+    uint32_t attn_window_size = 0;
+    float attn_rope_theta = 10000.0f;
+    uint8_t* q_proj_w = nullptr;
+    uint32_t q_proj_dtype = 0;
+    float* q_proj_b = nullptr;
+    uint8_t* k_proj_w = nullptr;
+    uint32_t k_proj_dtype = 0;
+    float* k_proj_b = nullptr;
+    uint8_t* v_proj_w = nullptr;
+    uint32_t v_proj_dtype = 0;
+    float* v_proj_b = nullptr;
+    uint8_t* o_proj_w = nullptr;
+    uint32_t o_proj_dtype = 0;
 
     uint32_t d_ff = 0;
     float* post_norm_w = nullptr;
@@ -403,10 +559,15 @@ struct BssmCudaContext {
     /* O(1) persistent recurrent state arena in VRAM */
     float* conv_states = nullptr;
     float* ssm_states = nullptr;
+    float* kv_k_rings = nullptr;
+    float* kv_v_rings = nullptr;
     size_t conv_stride = 0;
     size_t ssm_stride = 0;
+    size_t kv_ring_stride = 0;
     size_t conv_total_bytes = 0;
     size_t ssm_total_bytes = 0;
+    size_t kv_total_bytes = 0;
+    uint64_t step_pos = 0;
 
     /* Per-token preallocated scratch buffers in VRAM */
     float* d_hidden = nullptr;
@@ -418,6 +579,10 @@ struct BssmCudaContext {
     float* d_dt_raw = nullptr;
     float* d_ssm_y = nullptr;
     float* d_layer_out = nullptr;
+    float* d_attn_q = nullptr;
+    float* d_attn_k = nullptr;
+    float* d_attn_v = nullptr;
+    float* d_attn_out = nullptr;
     float* d_mlp_gate = nullptr;
     float* d_mlp_up = nullptr;
     float* d_mlp_act = nullptr;
@@ -432,6 +597,8 @@ bool alloc_arena_and_scratch(BssmCudaContext* ctx, size_t* out_vram_arena_bytes)
     ctx->ssm_stride = static_cast<size_t>(cfg->d_inner) * cfg->d_state;
     ctx->conv_total_bytes = static_cast<size_t>(cfg->n_layers) * ctx->conv_stride * sizeof(float);
     ctx->ssm_total_bytes = static_cast<size_t>(cfg->n_layers) * ctx->ssm_stride * sizeof(float);
+    ctx->kv_ring_stride = static_cast<size_t>(cfg->max_attn_window) * cfg->max_kv_dim;
+    ctx->kv_total_bytes = static_cast<size_t>(cfg->num_hybrid_layers) * ctx->kv_ring_stride * sizeof(float);
 
     bool ok =
         cudaMalloc(&ctx->conv_states, ctx->conv_total_bytes) == cudaSuccess &&
@@ -447,6 +614,15 @@ bool alloc_arena_and_scratch(BssmCudaContext* ctx, size_t* out_vram_arena_bytes)
         cudaMalloc(&ctx->d_layer_out, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
         cudaMalloc(&ctx->d_logits, static_cast<size_t>(cfg->vocab_size) * sizeof(float)) == cudaSuccess;
 
+    if (ok && cfg->num_hybrid_layers > 0 && ctx->kv_total_bytes > 0) {
+        ok = cudaMalloc(&ctx->kv_k_rings, ctx->kv_total_bytes) == cudaSuccess &&
+             cudaMalloc(&ctx->kv_v_rings, ctx->kv_total_bytes) == cudaSuccess &&
+             cudaMalloc(&ctx->d_attn_q, static_cast<size_t>(cfg->max_q_dim) * sizeof(float)) == cudaSuccess &&
+             cudaMalloc(&ctx->d_attn_k, static_cast<size_t>(cfg->max_kv_dim) * sizeof(float)) == cudaSuccess &&
+             cudaMalloc(&ctx->d_attn_v, static_cast<size_t>(cfg->max_kv_dim) * sizeof(float)) == cudaSuccess &&
+             cudaMalloc(&ctx->d_attn_out, static_cast<size_t>(cfg->max_q_dim) * sizeof(float)) == cudaSuccess;
+    }
+
     if (ok && cfg->max_d_ff > 0) {
         size_t mlp_bytes = static_cast<size_t>(cfg->max_d_ff) * sizeof(float);
         ok = cudaMalloc(&ctx->d_mlp_gate, mlp_bytes) == cudaSuccess &&
@@ -455,7 +631,7 @@ bool alloc_arena_and_scratch(BssmCudaContext* ctx, size_t* out_vram_arena_bytes)
     }
 
     if (ok && out_vram_arena_bytes) {
-        *out_vram_arena_bytes = ctx->conv_total_bytes + ctx->ssm_total_bytes;
+        *out_vram_arena_bytes = ctx->conv_total_bytes + ctx->ssm_total_bytes + 2 * ctx->kv_total_bytes;
     }
     return ok;
 }
@@ -473,45 +649,95 @@ void launch_layer_kernels(
     uint32_t norm_threads = (c.d_model >= 256u) ? 256u : ((c.d_model + 31u) & ~31u);
     if (norm_threads < 32u) norm_threads = 32u;
 
-    float* conv_st = ctx->conv_states + static_cast<size_t>(layer_idx) * ctx->conv_stride;
-    float* ssm_st = ctx->ssm_states + static_cast<size_t>(layer_idx) * ctx->ssm_stride;
-
     kernel_rmsnorm<<<1, norm_threads, 0, st>>>(
         ctx->d_normed, ctx->d_hidden, L.norm_w, c.d_model, c.rms_norm_eps
     );
 
-    launch_matvec(
-        st, ctx->d_xz, reinterpret_cast<const uint8_t*>(L.in_proj_w), L.in_proj_dtype,
-        ctx->d_normed, nullptr, 2 * c.d_inner, c.d_model
-    );
+    if (L.is_hybrid_attn != 0) {
+        uint32_t q_dim = L.attn_n_heads * L.attn_head_dim;
+        uint32_t kv_dim = L.attn_n_kv_heads * L.attn_head_dim;
+        uint32_t half_hd = L.attn_head_dim >> 1;
 
-    kernel_conv1d_silu_xz<<<blk_dinner, 256, 0, st>>>(
-        ctx->d_x_act, ctx->d_z_act, conv_st, ctx->d_xz, L.conv1d_w, L.conv1d_b, c.d_inner, c.d_conv
-    );
+        launch_matvec(
+            st, ctx->d_attn_q, reinterpret_cast<const uint8_t*>(L.q_proj_w), L.q_proj_dtype,
+            ctx->d_normed, L.q_proj_b, q_dim, c.d_model
+        );
+        launch_matvec(
+            st, ctx->d_attn_k, reinterpret_cast<const uint8_t*>(L.k_proj_w), L.k_proj_dtype,
+            ctx->d_normed, L.k_proj_b, kv_dim, c.d_model
+        );
+        launch_matvec(
+            st, ctx->d_attn_v, reinterpret_cast<const uint8_t*>(L.v_proj_w), L.v_proj_dtype,
+            ctx->d_normed, L.v_proj_b, kv_dim, c.d_model
+        );
 
-    launch_matvec(
-        st, ctx->d_x_dbl, reinterpret_cast<const uint8_t*>(L.x_proj_w), L.x_proj_dtype,
-        ctx->d_x_act, nullptr, c.dt_rank + 2 * c.d_state, c.d_inner
-    );
+        uint32_t rope_q_blks = (L.attn_n_heads * half_hd + 255u) / 256u;
+        uint32_t rope_k_blks = (L.attn_n_kv_heads * half_hd + 255u) / 256u;
+        kernel_rope_neox<<<rope_q_blks, 256, 0, st>>>(
+            ctx->d_attn_q, L.attn_n_heads, L.attn_head_dim, ctx->step_pos, L.attn_rope_theta
+        );
+        kernel_rope_neox<<<rope_k_blks, 256, 0, st>>>(
+            ctx->d_attn_k, L.attn_n_kv_heads, L.attn_head_dim, ctx->step_pos, L.attn_rope_theta
+        );
 
-    launch_matvec(
-        st, ctx->d_dt_raw, reinterpret_cast<const uint8_t*>(L.dt_proj_w), L.dt_proj_dtype,
-        ctx->d_x_dbl, L.dt_proj_b, c.d_inner, c.dt_rank
-    );
+        float* k_ring = ctx->kv_k_rings + static_cast<size_t>(L.hybrid_slot_idx) * ctx->kv_ring_stride;
+        float* v_ring = ctx->kv_v_rings + static_cast<size_t>(L.hybrid_slot_idx) * ctx->kv_ring_stride;
+        uint32_t blk_kv = (kv_dim + 255u) / 256u;
+        kernel_kv_ring_write<<<blk_kv, 256, 0, st>>>(
+            k_ring, v_ring, ctx->d_attn_k, ctx->d_attn_v, kv_dim, L.attn_window_size, ctx->step_pos
+        );
 
-    kernel_mamba_scan_gate<<<blk_dinner, 256, 0, st>>>(
-        ctx->d_ssm_y, ssm_st, ctx->d_x_act, ctx->d_dt_raw, L.a_log, ctx->d_x_dbl,
-        L.d_skip, ctx->d_z_act, c.d_inner, c.d_state, c.dt_rank
-    );
+        kernel_gqa_swa_decode<<<L.attn_n_heads, 32, 0, st>>>(
+            ctx->d_attn_out, k_ring, v_ring, ctx->d_attn_q,
+            L.attn_n_heads, L.attn_n_kv_heads, L.attn_head_dim, L.attn_window_size, ctx->step_pos
+        );
 
-    launch_matvec(
-        st, ctx->d_layer_out, reinterpret_cast<const uint8_t*>(L.out_proj_w), L.out_proj_dtype,
-        ctx->d_ssm_y, nullptr, c.d_model, c.d_inner
-    );
+        launch_matvec(
+            st, ctx->d_layer_out, reinterpret_cast<const uint8_t*>(L.o_proj_w), L.o_proj_dtype,
+            ctx->d_attn_out, nullptr, c.d_model, q_dim
+        );
 
-    kernel_residual_or_reversible<<<blk_dmodel, 256, 0, st>>>(
-        ctx->d_hidden, ctx->d_layer_out, c.d_model, c.use_reversible
-    );
+        /* Exact pretrained Transformer residual */
+        kernel_residual_or_reversible<<<blk_dmodel, 256, 0, st>>>(
+            ctx->d_hidden, ctx->d_layer_out, c.d_model, 0
+        );
+    } else {
+        float* conv_st = ctx->conv_states + static_cast<size_t>(layer_idx) * ctx->conv_stride;
+        float* ssm_st = ctx->ssm_states + static_cast<size_t>(layer_idx) * ctx->ssm_stride;
+
+        launch_matvec(
+            st, ctx->d_xz, reinterpret_cast<const uint8_t*>(L.in_proj_w), L.in_proj_dtype,
+            ctx->d_normed, nullptr, 2 * c.d_inner, c.d_model
+        );
+
+        kernel_conv1d_silu_xz<<<blk_dinner, 256, 0, st>>>(
+            ctx->d_x_act, ctx->d_z_act, conv_st, ctx->d_xz, L.conv1d_w, L.conv1d_b, c.d_inner, c.d_conv
+        );
+
+        launch_matvec(
+            st, ctx->d_x_dbl, reinterpret_cast<const uint8_t*>(L.x_proj_w), L.x_proj_dtype,
+            ctx->d_x_act, nullptr, c.dt_rank + 2 * c.d_state, c.d_inner
+        );
+
+        launch_matvec(
+            st, ctx->d_dt_raw, reinterpret_cast<const uint8_t*>(L.dt_proj_w), L.dt_proj_dtype,
+            ctx->d_x_dbl, L.dt_proj_b, c.d_inner, c.dt_rank
+        );
+
+        kernel_mamba_scan_gate<<<blk_dinner, 256, 0, st>>>(
+            ctx->d_ssm_y, ssm_st, ctx->d_x_act, ctx->d_dt_raw, L.a_log, ctx->d_x_dbl,
+            L.d_skip, ctx->d_z_act, c.d_inner, c.d_state, c.dt_rank
+        );
+
+        launch_matvec(
+            st, ctx->d_layer_out, reinterpret_cast<const uint8_t*>(L.out_proj_w), L.out_proj_dtype,
+            ctx->d_ssm_y, nullptr, c.d_model, c.d_inner
+        );
+
+        kernel_residual_or_reversible<<<blk_dmodel, 256, 0, st>>>(
+            ctx->d_hidden, ctx->d_layer_out, c.d_model, c.use_reversible
+        );
+    }
 
     /* Optional MOHAWK preserved SwiGLU MLP block (stateless, O(1) memory) */
     if (L.d_ff > 0 && L.post_norm_w && L.gate_proj_w && L.up_proj_w && L.down_proj_w) {
@@ -542,6 +768,8 @@ void launch_layer_kernels(
 
 BssmCudaLayerWeightsDev to_dev_view(const DeviceLayer& L) {
     BssmCudaLayerWeightsDev v{};
+    v.is_hybrid_attn = L.is_hybrid_attn;
+    v.hybrid_slot_idx = L.hybrid_slot_idx;
     v.norm_w = L.norm_w;
     v.in_proj_w = L.in_proj_w;
     v.in_proj_dtype = L.in_proj_dtype;
@@ -556,6 +784,22 @@ BssmCudaLayerWeightsDev to_dev_view(const DeviceLayer& L) {
     v.d_skip = L.d_skip;
     v.out_proj_w = L.out_proj_w;
     v.out_proj_dtype = L.out_proj_dtype;
+    v.attn_n_heads = L.attn_n_heads;
+    v.attn_n_kv_heads = L.attn_n_kv_heads;
+    v.attn_head_dim = L.attn_head_dim;
+    v.attn_window_size = L.attn_window_size;
+    v.attn_rope_theta = L.attn_rope_theta;
+    v.q_proj_w = L.q_proj_w;
+    v.q_proj_dtype = L.q_proj_dtype;
+    v.q_proj_b = L.q_proj_b;
+    v.k_proj_w = L.k_proj_w;
+    v.k_proj_dtype = L.k_proj_dtype;
+    v.k_proj_b = L.k_proj_b;
+    v.v_proj_w = L.v_proj_w;
+    v.v_proj_dtype = L.v_proj_dtype;
+    v.v_proj_b = L.v_proj_b;
+    v.o_proj_w = L.o_proj_w;
+    v.o_proj_dtype = L.o_proj_dtype;
     v.d_ff = L.d_ff;
     v.post_norm_w = L.post_norm_w;
     v.gate_proj_w = L.gate_proj_w;
@@ -619,6 +863,13 @@ void bssm_cuda_ctx_destroy(BssmCudaContext* ctx) {
             cudaFree(ctx->layers[i].a_log);
             cudaFree(ctx->layers[i].d_skip);
             cudaFree(ctx->layers[i].out_proj_w);
+            cudaFree(ctx->layers[i].q_proj_w);
+            cudaFree(ctx->layers[i].q_proj_b);
+            cudaFree(ctx->layers[i].k_proj_w);
+            cudaFree(ctx->layers[i].k_proj_b);
+            cudaFree(ctx->layers[i].v_proj_w);
+            cudaFree(ctx->layers[i].v_proj_b);
+            cudaFree(ctx->layers[i].o_proj_w);
             cudaFree(ctx->layers[i].post_norm_w);
             cudaFree(ctx->layers[i].gate_proj_w);
             cudaFree(ctx->layers[i].up_proj_w);
@@ -633,6 +884,8 @@ void bssm_cuda_ctx_destroy(BssmCudaContext* ctx) {
     cudaFree(ctx->norm_f_w);
     cudaFree(ctx->conv_states);
     cudaFree(ctx->ssm_states);
+    cudaFree(ctx->kv_k_rings);
+    cudaFree(ctx->kv_v_rings);
     cudaFree(ctx->d_hidden);
     cudaFree(ctx->d_normed);
     cudaFree(ctx->d_xz);
@@ -642,6 +895,10 @@ void bssm_cuda_ctx_destroy(BssmCudaContext* ctx) {
     cudaFree(ctx->d_dt_raw);
     cudaFree(ctx->d_ssm_y);
     cudaFree(ctx->d_layer_out);
+    cudaFree(ctx->d_attn_q);
+    cudaFree(ctx->d_attn_k);
+    cudaFree(ctx->d_attn_v);
+    cudaFree(ctx->d_attn_out);
     cudaFree(ctx->d_mlp_gate);
     cudaFree(ctx->d_mlp_up);
     cudaFree(ctx->d_mlp_act);
@@ -697,26 +954,48 @@ BssmCudaContext* bssm_cuda_ctx_create(
     for (uint32_t i = 0; i < cfg->n_layers; ++i) {
         const BssmCudaLayerWeightsHost& h = layers[i];
         DeviceLayer& d = ctx->layers[i];
+        d.is_hybrid_attn = h.is_hybrid_attn;
+        d.hybrid_slot_idx = h.hybrid_slot_idx;
         d.in_proj_dtype = h.in_proj_dtype;
         d.x_proj_dtype = h.x_proj_dtype;
         d.dt_proj_dtype = h.dt_proj_dtype;
         d.out_proj_dtype = h.out_proj_dtype;
+        d.attn_n_heads = h.attn_n_heads;
+        d.attn_n_kv_heads = h.attn_n_kv_heads;
+        d.attn_head_dim = h.attn_head_dim;
+        d.attn_window_size = h.attn_window_size;
+        d.attn_rope_theta = h.attn_rope_theta;
+        d.q_proj_dtype = h.q_proj_dtype;
+        d.k_proj_dtype = h.k_proj_dtype;
+        d.v_proj_dtype = h.v_proj_dtype;
+        d.o_proj_dtype = h.o_proj_dtype;
         d.d_ff = h.d_ff;
         d.gate_proj_dtype = h.gate_proj_dtype;
         d.up_proj_dtype = h.up_proj_dtype;
         d.down_proj_dtype = h.down_proj_dtype;
 
-        bool ok =
-            upload_buf(&d.norm_w, h.norm_w, static_cast<size_t>(cfg->d_model) * sizeof(float), &vram_weights) &&
-            upload_buf(&d.in_proj_w, h.in_proj_w, h.in_proj_bytes, &vram_weights) &&
-            upload_buf(&d.conv1d_w, h.conv1d_w, static_cast<size_t>(cfg->d_inner) * cfg->d_conv * sizeof(float), &vram_weights) &&
-            upload_buf(&d.conv1d_b, h.conv1d_b, h.conv1d_b ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
-            upload_buf(&d.x_proj_w, h.x_proj_w, h.x_proj_bytes, &vram_weights) &&
-            upload_buf(&d.dt_proj_w, h.dt_proj_w, h.dt_proj_bytes, &vram_weights) &&
-            upload_buf(&d.dt_proj_b, h.dt_proj_b, h.dt_proj_b ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
-            upload_buf(&d.a_log, h.a_log, static_cast<size_t>(cfg->d_inner) * cfg->d_state * sizeof(float), &vram_weights) &&
-            upload_buf(&d.d_skip, h.d_skip, h.d_skip ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
-            upload_buf(&d.out_proj_w, h.out_proj_w, h.out_proj_bytes, &vram_weights);
+        bool ok = upload_buf(&d.norm_w, h.norm_w, static_cast<size_t>(cfg->d_model) * sizeof(float), &vram_weights);
+        if (ok && h.is_hybrid_attn != 0) {
+            size_t q_dim = static_cast<size_t>(h.attn_n_heads) * h.attn_head_dim;
+            size_t kv_dim = static_cast<size_t>(h.attn_n_kv_heads) * h.attn_head_dim;
+            ok = upload_buf(&d.q_proj_w, h.q_proj_w, h.q_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.q_proj_b, h.q_proj_b, h.q_proj_b ? q_dim * sizeof(float) : 0, &vram_weights) &&
+                 upload_buf(&d.k_proj_w, h.k_proj_w, h.k_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.k_proj_b, h.k_proj_b, h.k_proj_b ? kv_dim * sizeof(float) : 0, &vram_weights) &&
+                 upload_buf(&d.v_proj_w, h.v_proj_w, h.v_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.v_proj_b, h.v_proj_b, h.v_proj_b ? kv_dim * sizeof(float) : 0, &vram_weights) &&
+                 upload_buf(&d.o_proj_w, h.o_proj_w, h.o_proj_bytes, &vram_weights);
+        } else if (ok) {
+            ok = upload_buf(&d.in_proj_w, h.in_proj_w, h.in_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.conv1d_w, h.conv1d_w, static_cast<size_t>(cfg->d_inner) * cfg->d_conv * sizeof(float), &vram_weights) &&
+                 upload_buf(&d.conv1d_b, h.conv1d_b, h.conv1d_b ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
+                 upload_buf(&d.x_proj_w, h.x_proj_w, h.x_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.dt_proj_w, h.dt_proj_w, h.dt_proj_bytes, &vram_weights) &&
+                 upload_buf(&d.dt_proj_b, h.dt_proj_b, h.dt_proj_b ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
+                 upload_buf(&d.a_log, h.a_log, static_cast<size_t>(cfg->d_inner) * cfg->d_state * sizeof(float), &vram_weights) &&
+                 upload_buf(&d.d_skip, h.d_skip, h.d_skip ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
+                 upload_buf(&d.out_proj_w, h.out_proj_w, h.out_proj_bytes, &vram_weights);
+        }
 
         if (ok && h.d_ff > 0) {
             ok = upload_buf(&d.post_norm_w, h.post_norm_w, static_cast<size_t>(cfg->d_model) * sizeof(float), &vram_weights) &&
@@ -761,6 +1040,11 @@ int bssm_cuda_ctx_reset(BssmCudaContext* ctx) {
     if (!ctx) return -1;
     if (cudaMemsetAsync(ctx->conv_states, 0, ctx->conv_total_bytes, ctx->stream) != cudaSuccess) return -2;
     if (cudaMemsetAsync(ctx->ssm_states, 0, ctx->ssm_total_bytes, ctx->stream) != cudaSuccess) return -3;
+    if (ctx->kv_k_rings && ctx->kv_total_bytes > 0) {
+        if (cudaMemsetAsync(ctx->kv_k_rings, 0, ctx->kv_total_bytes, ctx->stream) != cudaSuccess) return -5;
+        if (cudaMemsetAsync(ctx->kv_v_rings, 0, ctx->kv_total_bytes, ctx->stream) != cudaSuccess) return -6;
+    }
+    ctx->step_pos = 0;
     if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) return -4;
     return 0;
 }
@@ -811,6 +1095,7 @@ int bssm_cuda_forward_token(
     if (cudaStreamSynchronize(st) != cudaSuccess) {
         return -3;
     }
+    ctx->step_pos += 1;
     return 0;
 }
 
@@ -869,7 +1154,11 @@ int bssm_cuda_head_step_dev(
         ) != cudaSuccess) {
         return -2;
     }
-    return (cudaStreamSynchronize(st) == cudaSuccess) ? 0 : -3;
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        return -3;
+    }
+    ctx->step_pos += 1;
+    return 0;
 }
 
 /* --- Phase 4 Pager CUDA Memory Primitives --- */

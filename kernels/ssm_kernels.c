@@ -363,3 +363,99 @@ void bssm_reversible_uncouple_f32(
         x1[i] = y1[i] - f_x2[i];
     }
 }
+
+void bssm_rope_neox_f32(
+    float* x,
+    size_t n_heads,
+    size_t head_dim,
+    size_t pos,
+    float rope_theta
+) {
+    size_t half = head_dim / 2;
+    double p = (double)pos;
+    double theta = (double)rope_theta;
+    double inv_hd = 1.0 / (double)head_dim;
+
+    for (size_t j = 0; j < half; ++j) {
+        double exponent = -(2.0 * (double)j) * inv_hd;
+        double angle = p * pow(theta, exponent);
+        float c = (float)cos(angle);
+        float s = (float)sin(angle);
+        for (size_t h = 0; h < n_heads; ++h) {
+            float* xh = x + h * head_dim;
+            float x0 = xh[j];
+            float x1 = xh[j + half];
+            xh[j] = x0 * c - x1 * s;
+            xh[j + half] = x1 * c + x0 * s;
+        }
+    }
+}
+
+void bssm_gqa_swa_step_f32(
+    float* out,
+    float* k_ring,
+    float* v_ring,
+    const float* q,
+    const float* k,
+    const float* v,
+    size_t n_heads,
+    size_t n_kv_heads,
+    size_t head_dim,
+    size_t window_size,
+    size_t pos
+) {
+    size_t kv_dim = n_kv_heads * head_dim;
+    size_t slot = pos % window_size;
+    float* k_dst = k_ring + slot * kv_dim;
+    float* v_dst = v_ring + slot * kv_dim;
+    for (size_t i = 0; i < kv_dim; ++i) {
+        k_dst[i] = k[i];
+        v_dst[i] = v[i];
+    }
+
+    size_t valid_len = (pos + 1 < window_size) ? (pos + 1) : window_size;
+    size_t kv_rep = (n_kv_heads > 0) ? (n_heads / n_kv_heads) : 1;
+    if (kv_rep == 0) kv_rep = 1;
+    float scale = 1.0f / sqrtf((float)head_dim);
+
+    for (size_t h = 0; h < n_heads; ++h) {
+        size_t kv_h = h / kv_rep;
+        const float* q_h = q + h * head_dim;
+        float* out_h = out + h * head_dim;
+
+        float max_s = -INFINITY;
+        float sum_exp = 0.0f;
+        for (size_t d = 0; d < head_dim; ++d) {
+            out_h[d] = 0.0f;
+        }
+
+        for (size_t t = 0; t < valid_len; ++t) {
+            const float* k_t = k_ring + t * kv_dim + kv_h * head_dim;
+            const float* v_t = v_ring + t * kv_dim + kv_h * head_dim;
+            float dot = 0.0f;
+            for (size_t d = 0; d < head_dim; ++d) {
+                dot += q_h[d] * k_t[d];
+            }
+            float s = dot * scale;
+            if (s > max_s) {
+                float corr = (max_s == -INFINITY) ? 0.0f : expf(max_s - s);
+                sum_exp = sum_exp * corr + 1.0f;
+                for (size_t d = 0; d < head_dim; ++d) {
+                    out_h[d] = out_h[d] * corr + v_t[d];
+                }
+                max_s = s;
+            } else {
+                float w = expf(s - max_s);
+                sum_exp += w;
+                for (size_t d = 0; d < head_dim; ++d) {
+                    out_h[d] += w * v_t[d];
+                }
+            }
+        }
+
+        float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        for (size_t d = 0; d < head_dim; ++d) {
+            out_h[d] *= inv_sum;
+        }
+    }
+}
