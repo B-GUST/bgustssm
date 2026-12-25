@@ -2,8 +2,16 @@
 name = "bgustssm"
 version = "0.1.0"
 edition = "2021"
-description = "Minimalist C11/CUDA + Rust inference engine for Mamba-2, Hybrid SSM, and Reversible models with O(1) state memory"
+
+description = "Minimalist Rust + C11 AVX-512 + CUDA inference engine for Hybrid Mamba-2, GQA-SWA, and Reversible SSMs with O(1) state memory"
 license = "Apache-2.0"
+repository = "https://github.com/B-GUST/bgustssm"
+homepage = "https://bgustops.com/portfolio/bgustssm"
+documentation = "https://bgustops.com/docs"
+readme = "README.md"
+keywords = ["mamba", "ssm", "llm", "inference", "quantization"]
+categories = ["science", "algorithms"]
+exclude = [".GCC/", ".aiyoucli/", ".env*", "target/", "models/", "*.bssm", "*.gguf", "*.safetensors"]
 
 [features]
 default = []

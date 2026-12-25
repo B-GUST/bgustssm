@@ -8,3 +8,14 @@
 .aiyoucli/
 .metrics/
 *.log
+
+# Security, local tooling, and model artifacts
+.agents/
+.claude/
+.gemini/
+.bgust-pids
+AGENT.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+target/
