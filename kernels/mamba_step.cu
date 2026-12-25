@@ -9,13 +9,24 @@
 #include <string.h>
 
 #define BSSM_QK 32
+#define BSSM_QK_K 256
 #define BSSM_Q8_0_BLOCK_BYTES 34
 #define BSSM_Q4_0_BLOCK_BYTES 18
+#define BSSM_IQ4_XS_BLOCK_BYTES 136
+
+__device__ __constant__ int8_t KVALUES_IQ4NL_DEV[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
 
 namespace {
 
+__device__ __forceinline__ uint16_t read_u16_le_dev(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
 __device__ __forceinline__ float read_f16_le(const uint8_t* p) {
-    uint16_t bits = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    uint16_t bits = read_u16_le_dev(p);
     __half h = __ushort_as_half(bits);
     return __half2float(h);
 }
@@ -70,6 +81,23 @@ __global__ void kernel_embed_lookup(
             ? (static_cast<int>(blk[2 + lane] & 0x0Fu) - 8)
             : (static_cast<int>(blk[2 + (lane - 16)] >> 4) - 8);
         out[i] = static_cast<float>(q) * scale;
+    } else if (dtype == BSSM_DTYPE_IQ4_XS) {
+        uint32_t n_blocks = d_model / BSSM_QK_K;
+        size_t row_bytes = static_cast<size_t>(n_blocks) * BSSM_IQ4_XS_BLOCK_BYTES;
+        uint32_t b = i / BSSM_QK_K;
+        uint32_t in_blk = i % BSSM_QK_K;
+        uint32_t ib = in_blk / BSSM_QK;
+        uint32_t lane = in_blk % BSSM_QK;
+        const uint8_t* blk = emb + static_cast<size_t>(token_id) * row_bytes + static_cast<size_t>(b) * BSSM_IQ4_XS_BLOCK_BYTES;
+        float d = read_f16_le(blk);
+        uint16_t scales_h = read_u16_le_dev(blk + 2);
+        const uint8_t* scales_l = blk + 4;
+        int ls = (static_cast<int>((scales_l[ib >> 1] >> (4u * (ib & 1u))) & 0x0Fu)
+                  | (static_cast<int>((scales_h >> (2u * ib)) & 0x03u) << 4)) - 32;
+        float dl = d * (static_cast<float>(ls) + 0.5f);
+        const uint8_t* qsub = blk + 8 + static_cast<size_t>(ib) * 16u;
+        uint8_t idx = (lane < 16u) ? (qsub[lane] & 0x0Fu) : (qsub[lane - 16u] >> 4);
+        out[i] = dl * static_cast<float>(KVALUES_IQ4NL_DEV[idx]);
     }
 }
 
@@ -198,6 +226,50 @@ __global__ void kernel_matvec_q4_0(
             ? (static_cast<int>(blk[2 + lane] & 0x0Fu) - 8)
             : (static_cast<int>(blk[2 + (lane - 16)] >> 4) - 8);
         acc = fmaf(static_cast<float>(q) * scale, x[b * BSSM_QK + lane], acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        out[r] = bias ? (acc + bias[r]) : acc;
+    }
+}
+
+/* Warp-per-row on-the-fly IQ4_XS GEMV in GPU registers (4.25 bpw, 256-weight super-blocks) */
+__global__ void kernel_matvec_iq4_xs(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ weight_iq4,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    uint32_t rows,
+    uint32_t cols
+) {
+    uint32_t warps_per_block = blockDim.x >> 5;
+    uint32_t warp_in_block = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t r = blockIdx.x * warps_per_block + warp_in_block;
+    if (r >= rows) return;
+
+    uint32_t n_blocks = cols / BSSM_QK_K;
+    size_t row_bytes = static_cast<size_t>(n_blocks) * BSSM_IQ4_XS_BLOCK_BYTES;
+    const uint8_t* row_ptr = weight_iq4 + static_cast<size_t>(r) * row_bytes;
+
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + static_cast<size_t>(b) * BSSM_IQ4_XS_BLOCK_BYTES;
+        float d = read_f16_le(blk);
+        uint16_t scales_h = read_u16_le_dev(blk + 2);
+        const uint8_t* scales_l = blk + 4;
+        const uint8_t* qs = blk + 8;
+
+        #pragma unroll
+        for (uint32_t ib = 0; ib < 8u; ++ib) {
+            int ls = (static_cast<int>((scales_l[ib >> 1] >> (4u * (ib & 1u))) & 0x0Fu)
+                      | (static_cast<int>((scales_h >> (2u * ib)) & 0x03u) << 4)) - 32;
+            float dl = d * (static_cast<float>(ls) + 0.5f);
+            const uint8_t* qsub = qs + ib * 16u;
+            uint8_t idx = (lane < 16u) ? (qsub[lane] & 0x0Fu) : (qsub[lane - 16u] >> 4);
+            float w = dl * static_cast<float>(KVALUES_IQ4NL_DEV[idx]);
+            acc = fmaf(w, x[b * BSSM_QK_K + ib * BSSM_QK + lane], acc);
+        }
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -547,6 +619,10 @@ void launch_matvec(
         );
     } else if (dtype == BSSM_DTYPE_Q4_0) {
         kernel_matvec_q4_0<<<blocks, threads, 0, stream>>>(
+            out, weight, x, bias, rows, cols
+        );
+    } else if (dtype == BSSM_DTYPE_IQ4_XS) {
+        kernel_matvec_iq4_xs<<<blocks, threads, 0, stream>>>(
             out, weight, x, bias, rows, cols
         );
     }

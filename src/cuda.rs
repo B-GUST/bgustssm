@@ -477,6 +477,7 @@ fn dtype_code(dt: DType) -> Result<u32> {
         DType::F32 => Ok(0),
         DType::Q8_0 => Ok(3),
         DType::Q4_0 => Ok(4),
+        DType::Iq4Xs => Ok(5),
         other => Err(anyhow!("unsupported CUDA weight dtype {:?}", other)),
     }
 }
@@ -2267,6 +2268,133 @@ mod tests {
                 let r_spl = split.forward_token(3).unwrap().to_vec();
                 assert!(r_cpu.iter().zip(r_spl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-4);
             }
+        }
+    }
+
+    #[test]
+    fn cuda_iq4_xs_exact_parity_resident_paged_and_split() {
+        use crate::format::{FLAG_HAS_HYBRID_ATTN, FLAG_HAS_MLP};
+
+        // Dimensions multiple of 256 so heavy projections truly quantize to IQ4_XS (4.25 bpw)
+        let d_model = 256usize;
+        let d_inner = 512usize;
+        let d_state = 8usize;
+        let d_conv = 4usize;
+        let dt_rank = 32usize; // exercises automatic mixed-precision fallback to Q4_0
+        let d_ff = 512usize;
+        let vocab_size = 64usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize; // q_dim = 256, kv_dim = 128
+        let window_size = 4usize;
+        let rope_theta = 1_000_000.0f32;
+
+        let cfg = ModelConfig {
+            arch: ModelArch::HybridMamba2,
+            quant: DType::F32,
+            n_layers: 2,
+            d_model: d_model as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            expand: 2,
+            n_heads: n_heads as u32,
+            vocab_size: vocab_size as u32,
+            flags: FLAG_TIED_EMBEDDINGS | FLAG_HAS_HYBRID_ATTN | FLAG_HAS_MLP,
+        };
+
+        let ones = |n: usize| -> Vec<u8> {
+            vec![1.0f32; n].into_iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let meta_bytes: Vec<u8> = [n_heads as f32, n_kv_heads as f32, window_size as f32, rope_theta]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let owned: Vec<(String, Vec<u64>, Vec<u8>)> = vec![
+            ("backbone.embeddings.weight".into(), vec![vocab_size as u64, d_model as u64], det_f32_bytes(vocab_size * d_model, 0.1)),
+            ("backbone.norm_f.weight".into(), vec![d_model as u64], ones(d_model)),
+            // Layer 0: Mamba-2 + SwiGLU MLP
+            ("backbone.layers.0.norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.0.mixer.in_proj.weight".into(), vec![(2 * d_inner) as u64, d_model as u64], det_f32_bytes(2 * d_inner * d_model, 1.1)),
+            ("backbone.layers.0.mixer.conv1d.weight".into(), vec![d_inner as u64, d_conv as u64], det_f32_bytes(d_inner * d_conv, 1.2)),
+            ("backbone.layers.0.mixer.conv1d.bias".into(), vec![d_inner as u64], det_f32_bytes(d_inner, 1.25)),
+            ("backbone.layers.0.mixer.x_proj.weight".into(), vec![(dt_rank + 2 * d_state) as u64, d_inner as u64], det_f32_bytes((dt_rank + 2 * d_state) * d_inner, 1.3)),
+            ("backbone.layers.0.mixer.dt_proj.weight".into(), vec![d_inner as u64, dt_rank as u64], det_f32_bytes(d_inner * dt_rank, 1.4)),
+            ("backbone.layers.0.mixer.dt_proj.bias".into(), vec![d_inner as u64], det_f32_bytes(d_inner, 1.45)),
+            ("backbone.layers.0.mixer.A_log".into(), vec![d_inner as u64, d_state as u64], det_f32_bytes(d_inner * d_state, 1.5)),
+            ("backbone.layers.0.mixer.D".into(), vec![d_inner as u64], ones(d_inner)),
+            ("backbone.layers.0.mixer.out_proj.weight".into(), vec![d_model as u64, d_inner as u64], det_f32_bytes(d_model * d_inner, 1.6)),
+            ("backbone.layers.0.mlp.post_norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.0.mlp.gate_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 1.7)),
+            ("backbone.layers.0.mlp.up_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 1.8)),
+            ("backbone.layers.0.mlp.down_proj.weight".into(), vec![d_model as u64, d_ff as u64], det_f32_bytes(d_model * d_ff, 1.9)),
+            // Layer 1: Hybrid GQA Sliding-Window Attention + SwiGLU MLP
+            ("backbone.layers.1.norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.1.attn.meta".into(), vec![4], meta_bytes),
+            ("backbone.layers.1.attn.q_proj.weight".into(), vec![(n_heads * head_dim) as u64, d_model as u64], det_f32_bytes(n_heads * head_dim * d_model, 2.1)),
+            ("backbone.layers.1.attn.k_proj.weight".into(), vec![(n_kv_heads * head_dim) as u64, d_model as u64], det_f32_bytes(n_kv_heads * head_dim * d_model, 2.2)),
+            ("backbone.layers.1.attn.v_proj.weight".into(), vec![(n_kv_heads * head_dim) as u64, d_model as u64], det_f32_bytes(n_kv_heads * head_dim * d_model, 2.3)),
+            ("backbone.layers.1.attn.o_proj.weight".into(), vec![d_model as u64, (n_heads * head_dim) as u64], det_f32_bytes(d_model * n_heads * head_dim, 2.4)),
+            ("backbone.layers.1.mlp.post_norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.1.mlp.gate_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 2.5)),
+            ("backbone.layers.1.mlp.up_proj.weight".into(), vec![d_ff as u64, d_model as u64], det_f32_bytes(d_ff * d_model, 2.6)),
+            ("backbone.layers.1.mlp.down_proj.weight".into(), vec![d_model as u64, d_ff as u64], det_f32_bytes(d_model * d_ff, 2.7)),
+        ];
+
+        let f32_tmp = NamedTempFile::new().unwrap();
+        let inputs: Vec<TensorInput<'_>> = owned
+            .iter()
+            .map(|(n, sh, d)| TensorInput { name: n, dtype: DType::F32, shape: sh, data: d })
+            .collect();
+        write_bssm_file(f32_tmp.path(), &cfg, &inputs).unwrap();
+
+        let q4_tmp = NamedTempFile::new().unwrap();
+        let iq4_tmp = NamedTempFile::new().unwrap();
+        let rep_q4 = quantize_bssm_file(f32_tmp.path(), q4_tmp.path(), DType::Q4_0).unwrap();
+        let rep_iq4 = quantize_bssm_file(f32_tmp.path(), iq4_tmp.path(), DType::Iq4Xs).unwrap();
+        assert!(
+            rep_iq4.output_bytes < rep_q4.output_bytes,
+            "IQ4_XS file ({}) must be strictly smaller than Q4_0 ({})",
+            rep_iq4.output_bytes,
+            rep_q4.output_bytes
+        );
+
+        let f_check = BssmFile::open(iq4_tmp.path(), true).unwrap();
+        assert_eq!(f_check.tensor_info("backbone.embeddings.weight").unwrap().dtype, DType::Iq4Xs);
+        assert_eq!(f_check.tensor_info("backbone.layers.0.mixer.in_proj.weight").unwrap().dtype, DType::Iq4Xs);
+        assert_eq!(f_check.tensor_info("backbone.layers.0.mixer.dt_proj.weight").unwrap().dtype, DType::Q4_0);
+        assert_eq!(f_check.tensor_info("backbone.layers.1.attn.q_proj.weight").unwrap().dtype, DType::Iq4Xs);
+
+        let seq = [3u32, 17, 5, 42, 11, 29];
+        let mut cpu = MambaModel::from_bssm(f_check).unwrap();
+        let f_gpu = BssmFile::open(iq4_tmp.path(), false).unwrap();
+        let mut gpu = CudaMambaModel::from_bssm(&f_gpu).unwrap();
+
+        let total_bytes: usize = f_gpu.tensors().iter().map(|t| t.byte_len as usize).sum();
+        let mut paged = CudaPagedMambaModel::from_bssm_paged(
+            &f_gpu,
+            PagerConfig {
+                vram_budget_bytes: (total_bytes * 65) / 100,
+                ram_budget_bytes: total_bytes,
+                prefetch_depth: 1,
+            },
+        )
+        .unwrap();
+        let f_split = BssmFile::open(iq4_tmp.path(), false).unwrap();
+        let mut split = HeterogeneousSplitModel::from_bssm_split(f_split, 1).unwrap();
+
+        for (step, &tok) in seq.iter().enumerate() {
+            let l_cpu = cpu.forward_token(tok).unwrap().to_vec();
+            let l_gpu = gpu.forward_token(tok).unwrap().to_vec();
+            let l_pgd = paged.forward_token(tok).unwrap().to_vec();
+            let l_spl = split.forward_token(tok).unwrap().to_vec();
+
+            let d_gpu = l_cpu.iter().zip(l_gpu.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d_pgd = l_cpu.iter().zip(l_pgd.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d_spl = l_cpu.iter().zip(l_spl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(d_gpu < 1e-4, "IQ4_XS step {step} resident parity mismatch: {d_gpu}");
+            assert!(d_pgd < 1e-4, "IQ4_XS step {step} paged parity mismatch: {d_pgd}");
+            assert!(d_spl < 1e-4, "IQ4_XS step {step} split parity mismatch: {d_spl}");
         }
     }
 }

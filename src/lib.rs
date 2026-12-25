@@ -46,7 +46,9 @@ pub use perplexity::{
     PerplexityConfig, PerplexityReport, PerplexityStats, WindowSpan,
 };
 pub use quant::{
-    encode_f32_tensor_for_bssm, quantize_bssm_file, quantize_q4_0, quantize_q8_0,
-    should_quantize_tensor, QuantizeReport,
+    dequantize_iq4_xs, encode_f32_tensor_for_bssm, quantize_bssm_file,
+    quantize_bssm_file_with_imatrix, quantize_iq4_xs, quantize_iq4_xs_imatrix, quantize_q4_0,
+    quantize_q8_0, resolve_tensor_quant_dtype, should_quantize_tensor, ImportanceMatrix,
+    QuantizeReport, IQ4_XS_BLOCK_BYTES, KVALUES_IQ4NL, QK_K,
 };
 pub use sampler::{Sampler, SamplingParams};

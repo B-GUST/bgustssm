@@ -10,8 +10,10 @@ extern "C" {
 
 /* Quantization block constants matching .bssm v1 specification */
 #define BSSM_QK 32
+#define BSSM_QK_K 256
 #define BSSM_Q8_0_BLOCK_BYTES 34
 #define BSSM_Q4_0_BLOCK_BYTES 18
+#define BSSM_IQ4_XS_BLOCK_BYTES 136
 
 /* RMSNorm: out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i] */
 void bssm_rmsnorm_f32(
@@ -58,11 +60,26 @@ void bssm_matvec_q4_0_f32(
     size_t cols
 );
 
+/*
+ * On-the-fly IQ4_XS non-linear quantized matrix-vector multiply (SIMD AVX-512/AVX2 accelerated).
+ * cols must be a multiple of 256 (4.25 bpw, 136 bytes per 256-weight super-block).
+ */
+void bssm_matvec_iq4_xs_f32(
+    float* out,
+    const uint8_t* weight_iq4,
+    const float* x,
+    size_t rows,
+    size_t cols
+);
+
 /* Dequantize a single Q8_0 row of `cols` elements (multiple of 32) into `out`. */
 void bssm_dequant_row_q8_0(float* out, const uint8_t* row_q8, size_t cols);
 
 /* Dequantize a single Q4_0 row of `cols` elements (multiple of 32) into `out`. */
 void bssm_dequant_row_q4_0(float* out, const uint8_t* row_q4, size_t cols);
+
+/* Dequantize a single IQ4_XS row of `cols` elements (multiple of 256) into `out`. */
+void bssm_dequant_row_iq4_xs(float* out, const uint8_t* row_iq4, size_t cols);
 
 /* Element-wise SiLU: out[i] = x[i] / (1 + exp(-x[i])) */
 void bssm_silu_f32(float* out, const float* x, size_t n);

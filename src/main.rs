@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Result};
 use bgustssm::{
     compare_reports, convert_hf_dir_to_bssm, persist_eval_report, persist_perplexity_report,
-    quantize_bssm_file, run_eval_suite, run_perplexity, simd_backend_name, BssmFile, DType,
-    EvalReport, EvalStepper, EvalSuite, MambaModel, ModelArch, PagerConfig, PerplexityConfig,
-    Sampler, SamplingParams, SsmStateArena, SurrealSinkConfig, WeightPager,
+    quantize_bssm_file_with_imatrix, run_eval_suite, run_perplexity, simd_backend_name, BssmFile,
+    DType, EvalReport, EvalStepper, EvalSuite, MambaModel, ModelArch, PagerConfig,
+    PerplexityConfig, Sampler, SamplingParams, SsmStateArena, SurrealSinkConfig, WeightPager,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -39,6 +39,7 @@ enum DeviceArg {
 enum QuantArg {
     Q8_0,
     Q4_0,
+    Iq4Xs,
 }
 
 impl From<QuantArg> for DType {
@@ -46,6 +47,7 @@ impl From<QuantArg> for DType {
         match value {
             QuantArg::Q8_0 => DType::Q8_0,
             QuantArg::Q4_0 => DType::Q4_0,
+            QuantArg::Iq4Xs => DType::Iq4Xs,
         }
     }
 }
@@ -83,9 +85,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ArchArg::Mamba2)]
         arch: ArchArg,
     },
-    /// Quantize an F32 `.bssm` model to mixed-precision `Q8_0` or `Q4_0`.
+    /// Quantize an F32 (or Q8_0) `.bssm` model to mixed-precision `Q8_0`, `Q4_0`, or `IQ4_XS` (4.25 bpw).
     Quantize {
-        /// Input F32 `.bssm` file.
+        /// Input F32 or Q8_0 `.bssm` file.
         #[arg(long)]
         input: PathBuf,
         /// Output quantized `.bssm` file.
@@ -94,6 +96,15 @@ enum Command {
         /// Target quantization format.
         #[arg(long, value_enum, default_value_t = QuantArg::Q4_0)]
         quant: QuantArg,
+        /// Optional calibration text corpus for `IQ4_XS` importance-matrix (`imatrix`) weighting.
+        #[arg(long)]
+        imatrix_corpus: Option<PathBuf>,
+        /// Path to `tokenizer.json` (required when `--imatrix-corpus` is set).
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// Maximum calibration tokens to pass through the model for `imatrix` collection.
+        #[arg(long, default_value_t = 256)]
+        imatrix_tokens: usize,
     },
     /// Benchmark throughput (`tok/s`) and verify constant O(1) state arena across N steps.
     Bench {
@@ -287,13 +298,40 @@ fn main() -> Result<()> {
             input,
             output,
             quant,
+            imatrix_corpus,
+            tokenizer,
+            imatrix_tokens,
         } => {
             let t0 = Instant::now();
-            let report = quantize_bssm_file(&input, &output, quant.into())?;
+            let imatrix = if let Some(corpus_path) = imatrix_corpus {
+                let tok_path = tokenizer.ok_or_else(|| {
+                    anyhow!("--tokenizer is required when --imatrix-corpus is provided")
+                })?;
+                let tok = Tokenizer::from_file(&tok_path)
+                    .map_err(|e| anyhow!("failed to load tokenizer: {e}"))?;
+                let text = std::fs::read_to_string(&corpus_path)?;
+                let enc = tok
+                    .encode(text, false)
+                    .map_err(|e| anyhow!("failed to tokenize imatrix corpus: {e}"))?;
+                let ids: Vec<u32> = enc
+                    .get_ids()
+                    .iter()
+                    .copied()
+                    .take(imatrix_tokens.max(1))
+                    .collect();
+                let cal_file = BssmFile::open(&input, false)?;
+                let mut cal_model = MambaModel::from_bssm(cal_file)?;
+                Some(cal_model.collect_imatrix(&ids)?)
+            } else {
+                None
+            };
+            let report =
+                quantize_bssm_file_with_imatrix(&input, &output, quant.into(), imatrix.as_ref())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "elapsed_secs": t0.elapsed().as_secs_f64(),
+                    "imatrix_calibrated": imatrix.is_some(),
                     "report": report,
                 }))?
             );

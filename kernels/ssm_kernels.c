@@ -230,6 +230,108 @@ void bssm_matvec_q4_0_f32(
     }
 }
 
+static const int8_t BSSM_KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+static inline float dot_iq4_xs_block_f32(const uint8_t* blk, const float* x) {
+    float d = f16_bits_to_f32_c(read_u16_le_c(blk));
+    uint16_t scales_h = read_u16_le_c(blk + 2);
+    const uint8_t* scales_l = blk + 4;
+    const uint8_t* qs = blk + 8;
+
+#if defined(__AVX512F__)
+    __m128i lut = _mm_loadu_si128((const __m128i*)BSSM_KVALUES_IQ4NL);
+    __m128i mask = _mm_set1_epi8(0x0F);
+    __m512 vsum = _mm512_setzero_ps();
+    for (int ib = 0; ib < 8; ++ib) {
+        int ls = ((int)((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu)
+                  | ((int)((scales_h >> (2 * ib)) & 0x03u) << 4)) - 32;
+        float dl = d * ((float)ls + 0.5f);
+        __m128i packed = _mm_loadu_si128((const __m128i*)(qs + (size_t)ib * 16u));
+        __m128i lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(packed, mask));
+        __m128i hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
+        __m512 f_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
+        __m512 f_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
+        const float* xb = x + (size_t)ib * BSSM_QK;
+        __m512 prod = _mm512_fmadd_ps(
+            f_lo,
+            _mm512_loadu_ps(xb),
+            _mm512_mul_ps(f_hi, _mm512_loadu_ps(xb + 16))
+        );
+        vsum = _mm512_fmadd_ps(_mm512_set1_ps(dl), prod, vsum);
+    }
+    return _mm512_reduce_add_ps(vsum);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m128i lut = _mm_loadu_si128((const __m128i*)BSSM_KVALUES_IQ4NL);
+    __m128i mask = _mm_set1_epi8(0x0F);
+    __m256 vsum = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ++ib) {
+        int ls = ((int)((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu)
+                  | ((int)((scales_h >> (2 * ib)) & 0x03u) << 4)) - 32;
+        float dl = d * ((float)ls + 0.5f);
+        __m128i packed = _mm_loadu_si128((const __m128i*)(qs + (size_t)ib * 16u));
+        __m128i lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(packed, mask));
+        __m128i hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
+        const float* xb = x + (size_t)ib * BSSM_QK;
+
+        __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8));
+        __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_i8, 8)));
+        __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8));
+        __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)));
+
+        __m256 sub = _mm256_mul_ps(f0, _mm256_loadu_ps(xb));
+        sub = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), sub);
+        sub = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xb + 16), sub);
+        sub = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xb + 24), sub);
+        vsum = _mm256_fmadd_ps(_mm256_set1_ps(dl), sub, vsum);
+    }
+    __m128 lo = _mm256_castps256_ps128(vsum);
+    __m128 hi = _mm256_extractf128_ps(vsum, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+#else
+    float total = 0.0f;
+    for (int ib = 0; ib < 8; ++ib) {
+        int ls = ((int)((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu)
+                  | ((int)((scales_h >> (2 * ib)) & 0x03u) << 4)) - 32;
+        float dl = d * ((float)ls + 0.5f);
+        const uint8_t* qsub = qs + (size_t)ib * 16u;
+        const float* xb = x + (size_t)ib * BSSM_QK;
+        float acc = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            uint8_t byte = qsub[i];
+            acc += (float)BSSM_KVALUES_IQ4NL[byte & 0x0Fu] * xb[i]
+                 + (float)BSSM_KVALUES_IQ4NL[byte >> 4] * xb[i + 16];
+        }
+        total += dl * acc;
+    }
+    return total;
+#endif
+}
+
+void bssm_matvec_iq4_xs_f32(
+    float* out,
+    const uint8_t* weight_iq4,
+    const float* x,
+    size_t rows,
+    size_t cols
+) {
+    size_t nb = cols / BSSM_QK_K;
+    size_t row_bytes = nb * BSSM_IQ4_XS_BLOCK_BYTES;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t* row = weight_iq4 + r * row_bytes;
+        float acc = 0.0f;
+        for (size_t b = 0; b < nb; ++b) {
+            acc += dot_iq4_xs_block_f32(row + b * BSSM_IQ4_XS_BLOCK_BYTES, x + b * BSSM_QK_K);
+        }
+        out[r] = acc;
+    }
+}
+
 void bssm_dequant_row_q8_0(float* out, const uint8_t* row_q8, size_t cols) {
     size_t nb = cols / BSSM_QK;
     for (size_t b = 0; b < nb; ++b) {
@@ -254,6 +356,30 @@ void bssm_dequant_row_q4_0(float* out, const uint8_t* row_q4, size_t cols) {
             uint8_t byte = qs[i];
             dst[i] = scale * (float)((int)(byte & 0x0Fu) - 8);
             dst[i + 16] = scale * (float)((int)(byte >> 4) - 8);
+        }
+    }
+}
+
+void bssm_dequant_row_iq4_xs(float* out, const uint8_t* row_iq4, size_t cols) {
+    size_t nb = cols / BSSM_QK_K;
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = row_iq4 + b * BSSM_IQ4_XS_BLOCK_BYTES;
+        float d = f16_bits_to_f32_c(read_u16_le_c(blk));
+        uint16_t scales_h = read_u16_le_c(blk + 2);
+        const uint8_t* scales_l = blk + 4;
+        const uint8_t* qs = blk + 8;
+        float* dst_blk = out + b * BSSM_QK_K;
+        for (int ib = 0; ib < 8; ++ib) {
+            int ls = ((int)((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu)
+                      | ((int)((scales_h >> (2 * ib)) & 0x03u) << 4)) - 32;
+            float dl = d * ((float)ls + 0.5f);
+            const uint8_t* qsub = qs + (size_t)ib * 16u;
+            float* dst = dst_blk + (size_t)ib * BSSM_QK;
+            for (int i = 0; i < 16; ++i) {
+                uint8_t byte = qsub[i];
+                dst[i] = dl * (float)BSSM_KVALUES_IQ4NL[byte & 0x0Fu];
+                dst[i + 16] = dl * (float)BSSM_KVALUES_IQ4NL[byte >> 4];
+            }
         }
     }
 }

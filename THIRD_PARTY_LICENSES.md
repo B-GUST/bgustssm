@@ -4,7 +4,7 @@ Este archivo registra desde el día 0 las licencias y créditos de todas las her
 
 | Componente / Referencia | Repositorio | Licencia | Uso / inspiración en `bgustssm` | Para qué sirve |
 |---|---|---|---|---|
-| `ik_llama.cpp` | https://github.com/ikawrakow/ik_llama.cpp | **MIT** | Referencia de diseño (cero código copiado) | Referencia de cuantización `IQ4_XS`/`IQ4_KS`, kernels SIMD AVX-512 y baseline de benchmark |
+| `ik_llama.cpp` | https://github.com/ikawrakow/ik_llama.cpp | **MIT** | Referencia matemática y tabla no-lineal `KVALUES_IQ4NL` / formato de super-bloque `IQ4_XS` (4.25 bpw, implementación limpia propia en Rust/C11/CUDA) | Cuantización no-lineal SOTA `IQ4_XS` (Fase 3), kernels SIMD AVX-512 y CUDA `sm_89` |
 | `Colibri` | https://github.com/JustVugg/colibri | **Apache-2.0** | Inspiración arquitectónica directa | Paginación 3 niveles (VRAM / RAM / NVMe `mmap`), layout Int4 cache-friendly, core C minimalista que inspiró el `WeightPager` |
 | `MOHAWK` (arXiv:2408.10189, goombalab/MOHAWK) | https://github.com/goombalab/MOHAWK | **Apache-2.0** | Receta de destilación adoptada | Destilación progresiva en 3 etapas (*Matrix → Hidden State → End-to-End KL*) para Mamba-2 |
 | `MambaInLlama` | https://github.com/jxiw/MambaInLlama | **Apache-2.0** | Receta de transferencia aplicada | Mapeo `(Q,K,V) → (C,B,X)` y destilación híbrida (Fase 3) |

@@ -12,7 +12,9 @@ use crate::kernels::{
     conv1d_step_f32, dequant_row_f32, gqa_swa_step_f32, mamba_scan_step_f32, matvec_f32,
     matvec_quant_f32, reversible_couple_f32, rmsnorm_f32, rope_neox_f32, silu_f32,
 };
-use crate::quant::{Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK};
+use crate::quant::{
+    ImportanceMatrix, IQ4_XS_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK, QK_K,
+};
 use anyhow::{anyhow, bail, ensure, Result};
 
 const RMS_NORM_EPS: f32 = 1e-5;
@@ -153,8 +155,11 @@ impl MambaModel {
     /// `SsmStateArena` and preallocated scratch buffers.
     pub fn from_bssm(file: BssmFile) -> Result<Self> {
         ensure!(
-            matches!(file.config.quant, DType::F32 | DType::Q8_0 | DType::Q4_0),
-            "unsupported .bssm quant {:?} (supported: F32, Q8_0, Q4_0)",
+            matches!(
+                file.config.quant,
+                DType::F32 | DType::Q8_0 | DType::Q4_0 | DType::Iq4Xs
+            ),
+            "unsupported .bssm quant {:?} (supported: F32, Q8_0, Q4_0, Iq4Xs)",
             file.config.quant
         );
         let d_model = file.config.d_model as usize;
@@ -266,6 +271,331 @@ impl MambaModel {
     /// Idempotently zero all recurrent SSM/conv states without reallocating.
     pub fn reset(&mut self) {
         self.arena.reset();
+    }
+
+    /// Collect per-column activation importance statistics (`E[a_j^2]`) across all
+    /// 2D projection matrices for `IQ4_XS` importance-matrix (`imatrix`) calibration.
+    pub fn collect_imatrix(&mut self, token_ids: &[u32]) -> Result<ImportanceMatrix> {
+        ensure!(
+            !token_ids.is_empty(),
+            "collect_imatrix requires at least 1 calibration token"
+        );
+        self.reset();
+        let mut accum: std::collections::HashMap<String, Vec<f64>> =
+            std::collections::HashMap::new();
+        let mut add_input = |name: &str, x: &[f32]| {
+            let entry = accum
+                .entry(name.to_string())
+                .or_insert_with(|| vec![0.0f64; x.len()]);
+            for (dst, &v) in entry.iter_mut().zip(x.iter()) {
+                let f = v as f64;
+                *dst += f * f;
+            }
+        };
+
+        for &token_id in token_ids {
+            let tok = token_id as usize;
+            ensure!(
+                tok < self.vocab_size,
+                "token_id {tok} out of range (vocab_size={})",
+                self.vocab_size
+            );
+            load_embedding_row(
+                &self.file,
+                "backbone.embeddings.weight",
+                tok,
+                self.d_model,
+                &mut self.scratch.hidden,
+            )?;
+            for layer_idx in 0..self.layers.len() {
+                self.step_layer_record_imatrix(layer_idx, &mut add_input)?;
+            }
+            let norm_f = tensor_slice(&self.file, "backbone.norm_f.weight")?;
+            rmsnorm_f32(
+                &mut self.scratch.normed,
+                &self.scratch.hidden,
+                norm_f,
+                RMS_NORM_EPS,
+            )?;
+            add_input(&self.lm_head_name, &self.scratch.normed);
+            self.arena.record_step();
+        }
+        self.reset();
+
+        let inv_n = 1.0 / (token_ids.len() as f64);
+        Ok(accum
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().map(|s| (s * inv_n).max(1e-8) as f32).collect()))
+            .collect())
+    }
+
+    fn step_layer_record_imatrix<F>(&mut self, layer_idx: usize, add_input: &mut F) -> Result<()>
+    where
+        F: FnMut(&str, &[f32]),
+    {
+        let names = &self.layers[layer_idx];
+        let d_model = self.d_model;
+        let pos = self.arena.steps_processed() as usize;
+
+        let norm_w = tensor_slice(&self.file, &names.norm_w)?;
+        rmsnorm_f32(&mut self.scratch.normed, &self.scratch.hidden, norm_w, RMS_NORM_EPS)?;
+
+        match &names.mixer {
+            LayerMixerKind::Mamba(m) => {
+                let d_inner = self.d_inner;
+                let d_state = self.d_state;
+                let d_conv = self.d_conv;
+                let dt_rank = self.dt_rank;
+
+                add_input(&m.in_proj_w, &self.scratch.normed);
+                matvec_tensor(
+                    &self.file,
+                    &m.in_proj_w,
+                    &mut self.scratch.xz,
+                    &self.scratch.normed,
+                    2 * d_inner,
+                    d_model,
+                )?;
+
+                let conv1d_w = tensor_slice(&self.file, &m.conv1d_w)?;
+                let conv1d_b = m
+                    .conv1d_b
+                    .as_deref()
+                    .map(|n| tensor_slice(&self.file, n))
+                    .transpose()?;
+                let dt_proj_b = m
+                    .dt_proj_b
+                    .as_deref()
+                    .map(|n| tensor_slice(&self.file, n))
+                    .transpose()?;
+                let a_log = tensor_slice(&self.file, &m.a_log)?;
+                let d_skip = m
+                    .d_skip
+                    .as_deref()
+                    .map(|n| tensor_slice(&self.file, n))
+                    .transpose()?;
+
+                let (conv_state, ssm_state) = self
+                    .arena
+                    .layer_states_mut(layer_idx)
+                    .ok_or_else(|| anyhow!("invalid layer_idx {layer_idx}"))?;
+
+                let (x_branch, z_branch) = self.scratch.xz.split_at(d_inner);
+                conv1d_step_f32(
+                    &mut self.scratch.conv_out,
+                    conv_state,
+                    x_branch,
+                    conv1d_w,
+                    conv1d_b,
+                    d_inner,
+                    d_conv,
+                )?;
+                silu_f32(&mut self.scratch.x_act, &self.scratch.conv_out)?;
+                silu_f32(&mut self.scratch.z_act, z_branch)?;
+
+                add_input(&m.x_proj_w, &self.scratch.x_act);
+                matvec_tensor(
+                    &self.file,
+                    &m.x_proj_w,
+                    &mut self.scratch.x_dbl,
+                    &self.scratch.x_act,
+                    dt_rank + 2 * d_state,
+                    d_inner,
+                )?;
+                let dt_in = &self.scratch.x_dbl[..dt_rank];
+                let b = &self.scratch.x_dbl[dt_rank..dt_rank + d_state];
+                let c = &self.scratch.x_dbl[dt_rank + d_state..];
+
+                add_input(&m.dt_proj_w, dt_in);
+                matvec_tensor(
+                    &self.file,
+                    &m.dt_proj_w,
+                    &mut self.scratch.dt_raw,
+                    dt_in,
+                    d_inner,
+                    dt_rank,
+                )?;
+                if let Some(bias) = dt_proj_b {
+                    for (dst, &bv) in self.scratch.dt_raw.iter_mut().zip(bias.iter()) {
+                        *dst += bv;
+                    }
+                }
+
+                mamba_scan_step_f32(
+                    &mut self.scratch.ssm_y,
+                    ssm_state,
+                    &self.scratch.x_act,
+                    &self.scratch.dt_raw,
+                    a_log,
+                    b,
+                    c,
+                    d_skip,
+                    d_inner,
+                    d_state,
+                )?;
+
+                for (y, &z) in self.scratch.ssm_y.iter_mut().zip(self.scratch.z_act.iter()) {
+                    *y *= z;
+                }
+
+                add_input(&m.out_proj_w, &self.scratch.ssm_y);
+                matvec_tensor(
+                    &self.file,
+                    &m.out_proj_w,
+                    &mut self.scratch.layer_out,
+                    &self.scratch.ssm_y,
+                    d_model,
+                    d_inner,
+                )?;
+
+                if self.use_reversible {
+                    let half = d_model / 2;
+                    let (x1, x2) = self.scratch.hidden.split_at(half);
+                    let (f_x2, g_y1) = self.scratch.layer_out.split_at(half);
+                    reversible_couple_f32(
+                        &mut self.scratch.rev_y1,
+                        &mut self.scratch.rev_y2,
+                        x1,
+                        x2,
+                        f_x2,
+                        g_y1,
+                    )?;
+                    self.scratch.hidden[..half].copy_from_slice(&self.scratch.rev_y1);
+                    self.scratch.hidden[half..].copy_from_slice(&self.scratch.rev_y2);
+                } else {
+                    for (h, &delta) in self
+                        .scratch
+                        .hidden
+                        .iter_mut()
+                        .zip(self.scratch.layer_out.iter())
+                    {
+                        *h += delta;
+                    }
+                }
+            }
+            LayerMixerKind::HybridAttn(a) => {
+                let q = &mut self.scratch.attn_q[..a.q_dim];
+                let k = &mut self.scratch.attn_k[..a.kv_dim];
+                let v = &mut self.scratch.attn_v[..a.kv_dim];
+                let attn_out = &mut self.scratch.attn_out[..a.q_dim];
+
+                add_input(&a.q_proj_w, &self.scratch.normed);
+                add_input(&a.k_proj_w, &self.scratch.normed);
+                add_input(&a.v_proj_w, &self.scratch.normed);
+
+                matvec_tensor(&self.file, &a.q_proj_w, q, &self.scratch.normed, a.q_dim, d_model)?;
+                if let Some(qb_name) = a.q_proj_b.as_deref() {
+                    let qb = tensor_slice(&self.file, qb_name)?;
+                    for (dst, &bv) in q.iter_mut().zip(qb.iter()) {
+                        *dst += bv;
+                    }
+                }
+                matvec_tensor(&self.file, &a.k_proj_w, k, &self.scratch.normed, a.kv_dim, d_model)?;
+                if let Some(kb_name) = a.k_proj_b.as_deref() {
+                    let kb = tensor_slice(&self.file, kb_name)?;
+                    for (dst, &bv) in k.iter_mut().zip(kb.iter()) {
+                        *dst += bv;
+                    }
+                }
+                matvec_tensor(&self.file, &a.v_proj_w, v, &self.scratch.normed, a.kv_dim, d_model)?;
+                if let Some(vb_name) = a.v_proj_b.as_deref() {
+                    let vb = tensor_slice(&self.file, vb_name)?;
+                    for (dst, &bv) in v.iter_mut().zip(vb.iter()) {
+                        *dst += bv;
+                    }
+                }
+
+                rope_neox_f32(q, a.n_heads, a.head_dim, pos, a.rope_theta)?;
+                rope_neox_f32(k, a.n_kv_heads, a.head_dim, pos, a.rope_theta)?;
+
+                let (k_ring, v_ring) = self
+                    .arena
+                    .layer_kv_rings_mut(layer_idx)
+                    .ok_or_else(|| anyhow!("missing KV ring buffer for hybrid layer {layer_idx}"))?;
+
+                gqa_swa_step_f32(
+                    attn_out,
+                    k_ring,
+                    v_ring,
+                    q,
+                    k,
+                    v,
+                    a.n_heads,
+                    a.n_kv_heads,
+                    a.head_dim,
+                    a.window_size,
+                    pos,
+                )?;
+
+                add_input(&a.o_proj_w, attn_out);
+                matvec_tensor(
+                    &self.file,
+                    &a.o_proj_w,
+                    &mut self.scratch.layer_out,
+                    attn_out,
+                    d_model,
+                    a.q_dim,
+                )?;
+                for (h, &delta) in self
+                    .scratch
+                    .hidden
+                    .iter_mut()
+                    .zip(self.scratch.layer_out.iter())
+                {
+                    *h += delta;
+                }
+            }
+        }
+
+        if let Some(mlp) = &names.mlp {
+            let d_ff = mlp.d_ff;
+            let post_norm_w = tensor_slice(&self.file, &mlp.post_norm_w)?;
+            rmsnorm_f32(&mut self.scratch.normed, &self.scratch.hidden, post_norm_w, RMS_NORM_EPS)?;
+            add_input(&mlp.gate_proj_w, &self.scratch.normed);
+            add_input(&mlp.up_proj_w, &self.scratch.normed);
+            matvec_tensor(
+                &self.file,
+                &mlp.gate_proj_w,
+                &mut self.scratch.mlp_gate[..d_ff],
+                &self.scratch.normed,
+                d_ff,
+                d_model,
+            )?;
+            matvec_tensor(
+                &self.file,
+                &mlp.up_proj_w,
+                &mut self.scratch.mlp_up[..d_ff],
+                &self.scratch.normed,
+                d_ff,
+                d_model,
+            )?;
+            silu_f32(&mut self.scratch.mlp_act[..d_ff], &self.scratch.mlp_gate[..d_ff])?;
+            for (a, &u) in self.scratch.mlp_act[..d_ff]
+                .iter_mut()
+                .zip(self.scratch.mlp_up[..d_ff].iter())
+            {
+                *a *= u;
+            }
+            add_input(&mlp.down_proj_w, &self.scratch.mlp_act[..d_ff]);
+            matvec_tensor(
+                &self.file,
+                &mlp.down_proj_w,
+                &mut self.scratch.layer_out,
+                &self.scratch.mlp_act[..d_ff],
+                d_model,
+                d_ff,
+            )?;
+            for (h, &delta) in self
+                .scratch
+                .hidden
+                .iter_mut()
+                .zip(self.scratch.layer_out.iter())
+            {
+                *h += delta;
+            }
+        }
+
+        Ok(())
     }
 
     /// Process one token through all SSM layers and return a slice of `vocab_size`
@@ -651,7 +981,7 @@ fn matvec_tensor(
         .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
     match info.dtype {
         DType::F32 => matvec_f32(out, tensor_slice(file, name)?, x, rows, cols),
-        dt @ (DType::Q8_0 | DType::Q4_0) => {
+        dt @ (DType::Q8_0 | DType::Q4_0 | DType::Iq4Xs) => {
             let bytes = file
                 .tensor_bytes(name)
                 .ok_or_else(|| anyhow!("missing bytes for '{name}'"))?;
@@ -678,16 +1008,17 @@ fn load_embedding_row(
             out.copy_from_slice(&emb[start..start + d_model]);
             Ok(())
         }
-        dt @ (DType::Q8_0 | DType::Q4_0) => {
+        dt @ (DType::Q8_0 | DType::Q4_0 | DType::Iq4Xs) => {
             let bytes = file
                 .tensor_bytes(name)
                 .ok_or_else(|| anyhow!("missing bytes for '{name}'"))?;
-            let block_bytes = if dt == DType::Q8_0 {
-                Q8_0_BLOCK_BYTES
-            } else {
-                Q4_0_BLOCK_BYTES
+            let (block_elems, block_bytes) = match dt {
+                DType::Q8_0 => (QK, Q8_0_BLOCK_BYTES),
+                DType::Q4_0 => (QK, Q4_0_BLOCK_BYTES),
+                DType::Iq4Xs => (QK_K, IQ4_XS_BLOCK_BYTES),
+                _ => unreachable!(),
             };
-            let row_bytes = (d_model / QK) * block_bytes;
+            let row_bytes = (d_model / block_elems) * block_bytes;
             let start = tok * row_bytes;
             dequant_row_f32(dt, out, &bytes[start..start + row_bytes])
         }
@@ -705,7 +1036,10 @@ fn require_tensor_shape(
         .tensor_info(name)
         .ok_or_else(|| anyhow!("missing required tensor '{name}'"))?;
     let dtype_ok = if allow_quantized {
-        matches!(info.dtype, DType::F32 | DType::Q8_0 | DType::Q4_0)
+        matches!(
+            info.dtype,
+            DType::F32 | DType::Q8_0 | DType::Q4_0 | DType::Iq4Xs
+        )
     } else {
         info.dtype == DType::F32
     };

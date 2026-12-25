@@ -9,9 +9,10 @@ extern "C" {
 #endif
 
 /* Matches bgustssm::format::DType discriminants */
-#define BSSM_DTYPE_F32  0
-#define BSSM_DTYPE_Q8_0 3
-#define BSSM_DTYPE_Q4_0 4
+#define BSSM_DTYPE_F32    0
+#define BSSM_DTYPE_Q8_0   3
+#define BSSM_DTYPE_Q4_0   4
+#define BSSM_DTYPE_IQ4_XS 5
 
 typedef struct BssmCudaContext BssmCudaContext;
 
