@@ -176,6 +176,15 @@ enum Command {
         /// Host pinned RAM budget in MiB when `--vram-mib` is set.
         #[arg(long, default_value_t = 2048)]
         ram_mib: usize,
+        /// Optional heterogeneous split GPU layer count (`0..=n_layers` on CUDA, remainder in-place on multi-core CPU AVX-512).
+        #[arg(long)]
+        gpu_layers: Option<usize>,
+        /// Print only the newly generated completion text (without echoing the input prompt).
+        #[arg(long, default_value_t = false)]
+        only_response: bool,
+        /// Repetition penalty applied over the recent token window (`1.0` = disabled, e.g. `1.15`).
+        #[arg(long, default_value_t = 1.0)]
+        repeat_penalty: f32,
     },
     /// Run a declarative Promptfoo-inspired evaluation & benchmark suite against a `.bssm` model.
     Eval {
@@ -554,6 +563,9 @@ fn main() -> Result<()> {
             device,
             vram_mib,
             ram_mib,
+            gpu_layers,
+            only_response,
+            repeat_penalty,
         } => {
             let tok = Tokenizer::from_file(&tokenizer)
                 .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tokenizer.display()))?;
@@ -564,14 +576,26 @@ fn main() -> Result<()> {
             if prompt_ids.is_empty() {
                 return Err(anyhow!("prompt encoded to 0 tokens"));
             }
+            let eos_ids: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "</s>", "<|eot_id|>"]
+                .iter()
+                .filter_map(|s| tok.token_to_id(s))
+                .collect();
 
             let file = BssmFile::open(&model, false)?;
             let mut sampler = Sampler::new(seed, SamplingParams { temperature, top_p });
             let t0 = Instant::now();
             let (backend_label, arena_bytes, generated) = match device {
                 DeviceArg::Cpu => {
+                    let _ = (vram_mib, ram_mib, gpu_layers);
                     let mut engine = MambaModel::from_bssm(file)?;
-                    let gen = run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
+                    let gen = run_generation(
+                        prompt_ids,
+                        max_tokens,
+                        &mut sampler,
+                        &mut engine,
+                        &eos_ids,
+                        repeat_penalty,
+                    )?;
                     (
                         format!("cpu/{}", simd_backend_name()),
                         engine.arena().memory_bytes(),
@@ -582,7 +606,29 @@ fn main() -> Result<()> {
                     #[cfg(feature = "cuda")]
                     {
                         let info = bgustssm::cuda_device_info()?;
-                        if let Some(v_mib) = vram_mib {
+                        if let Some(gl) = gpu_layers {
+                            let mut engine =
+                                bgustssm::HeterogeneousSplitModel::from_bssm_split(file, gl)?;
+                            let gen = run_generation(
+                                prompt_ids,
+                                max_tokens,
+                                &mut sampler,
+                                &mut engine,
+                                &eos_ids,
+                                repeat_penalty,
+                            )?;
+                            (
+                                format!(
+                                    "split({}g/{}c)/{}+cpu/{}",
+                                    engine.gpu_layers(),
+                                    engine.cpu_layers(),
+                                    info.name,
+                                    simd_backend_name()
+                                ),
+                                engine.vram_arena_bytes() + engine.cpu_arena_bytes(),
+                                gen,
+                            )
+                        } else if let Some(v_mib) = vram_mib {
                             let mut engine = bgustssm::CudaPagedMambaModel::from_bssm_paged(
                                 &file,
                                 PagerConfig {
@@ -591,8 +637,14 @@ fn main() -> Result<()> {
                                     prefetch_depth: 1,
                                 },
                             )?;
-                            let gen =
-                                run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
+                            let gen = run_generation(
+                                prompt_ids,
+                                max_tokens,
+                                &mut sampler,
+                                &mut engine,
+                                &eos_ids,
+                                repeat_penalty,
+                            )?;
                             (
                                 format!("cuda-paged/{}", info.name),
                                 engine.vram_arena_bytes(),
@@ -600,8 +652,14 @@ fn main() -> Result<()> {
                             )
                         } else {
                             let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
-                            let gen =
-                                run_generation(prompt_ids, max_tokens, &mut sampler, &mut engine)?;
+                            let gen = run_generation(
+                                prompt_ids,
+                                max_tokens,
+                                &mut sampler,
+                                &mut engine,
+                                &eos_ids,
+                                repeat_penalty,
+                            )?;
                             (
                                 format!("cuda/{}", info.name),
                                 engine.vram_arena_bytes(),
@@ -611,7 +669,7 @@ fn main() -> Result<()> {
                     }
                     #[cfg(not(feature = "cuda"))]
                     {
-                        let _ = (vram_mib, ram_mib);
+                        let _ = (vram_mib, ram_mib, gpu_layers);
                         return Err(anyhow!(
                             "bgustssm was built without CUDA support; rebuild with `--features cuda`"
                         ));
@@ -623,7 +681,11 @@ fn main() -> Result<()> {
             let decoded = tok
                 .decode(&generated, true)
                 .map_err(|e| anyhow!("tokenizer decode error: {e}"))?;
-            println!("{prompt}{decoded}");
+            if only_response {
+                println!("{decoded}");
+            } else {
+                println!("{prompt}{decoded}");
+            }
             eprintln!(
                 "[bgustssm/{backend_label}] prefill={} tok, gen={} tok, {:.2} tok/s, O(1) arena={} B",
                 prompt_ids.len(),
@@ -935,22 +997,52 @@ fn run_matrix(
     Ok(())
 }
 
+fn sample_with_repeat_penalty(
+    sampler: &mut Sampler,
+    logits: &[f32],
+    recent: &[u32],
+    repeat_penalty: f32,
+) -> Result<u32> {
+    if (repeat_penalty - 1.0).abs() < 1e-4 || recent.is_empty() {
+        return sampler.sample(logits);
+    }
+    let mut adjusted = logits.to_vec();
+    let window_start = recent.len().saturating_sub(64);
+    for &tid in &recent[window_start..] {
+        if let Some(slot) = adjusted.get_mut(tid as usize) {
+            if *slot > 0.0 {
+                *slot /= repeat_penalty;
+            } else {
+                *slot *= repeat_penalty;
+            }
+        }
+    }
+    sampler.sample(&adjusted)
+}
+
 fn run_generation<E: EvalStepper>(
     prompt_ids: &[u32],
     max_tokens: usize,
     sampler: &mut Sampler,
     engine: &mut E,
+    eos_ids: &[u32],
+    repeat_penalty: f32,
 ) -> Result<Vec<u32>> {
+    let mut history: Vec<u32> = prompt_ids.to_vec();
     let mut next_tok = 0u32;
     for &id in prompt_ids {
         let logits = engine.step_token(id)?;
-        next_tok = sampler.sample(logits)?;
+        next_tok = sample_with_repeat_penalty(sampler, logits, &history, repeat_penalty)?;
     }
     let mut generated = Vec::with_capacity(max_tokens);
     for _ in 0..max_tokens {
+        if eos_ids.contains(&next_tok) {
+            break;
+        }
         generated.push(next_tok);
+        history.push(next_tok);
         let logits = engine.step_token(next_tok)?;
-        next_tok = sampler.sample(logits)?;
+        next_tok = sample_with_repeat_penalty(sampler, logits, &history, repeat_penalty)?;
     }
     Ok(generated)
 }

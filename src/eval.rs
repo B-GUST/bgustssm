@@ -217,6 +217,19 @@ impl EvalStepper for crate::cuda::CudaPagedMambaModel<'_> {
     }
 }
 
+#[cfg(feature = "cuda")]
+impl EvalStepper for crate::cuda::HeterogeneousSplitModel {
+    fn step_token(&mut self, token_id: u32) -> Result<&[f32]> {
+        self.forward_token(token_id)
+    }
+    fn reset_state(&mut self) -> Result<()> {
+        self.reset()
+    }
+    fn arena_bytes(&self) -> usize {
+        self.vram_arena_bytes() + self.cpu_arena_bytes()
+    }
+}
+
 impl EvalSuite {
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
