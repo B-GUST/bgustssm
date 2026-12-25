@@ -311,6 +311,68 @@ impl MambaModel {
         Ok(&self.scratch.logits)
     }
 
+    /// Load (and dequantize if Q8_0/Q4_0) one embedding row from zero-copy `mmap`
+    /// into `out` (`len == d_model`). Used by the heterogeneous GPU+CPU split engine
+    /// to feed the mapped pinned bridge when embeddings stay in DDR5 RAM.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn load_embedding_into(&self, token_id: u32, out: &mut [f32]) -> Result<()> {
+        let tok = token_id as usize;
+        ensure!(
+            tok < self.vocab_size,
+            "token_id {tok} out of range (vocab_size={})",
+            self.vocab_size
+        );
+        ensure!(out.len() == self.d_model, "embedding output len != d_model");
+        load_embedding_row(&self.file, "backbone.embeddings.weight", tok, self.d_model, out)
+    }
+
+    /// Execute CPU AVX-512 tail layers `start_layer..n_layers` + final RMSNorm + LM head
+    /// in-place over zero-copy `mmap` DDR5 starting from `hidden_in` (read directly from
+    /// the zero-copy `cudaHostAllocMapped` bridge). Performs zero heap allocations.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn forward_tail_from_hidden(
+        &mut self,
+        start_layer: usize,
+        hidden_in: &[f32],
+    ) -> Result<&[f32]> {
+        ensure!(
+            start_layer <= self.layers.len(),
+            "start_layer {start_layer} > n_layers {}",
+            self.layers.len()
+        );
+        ensure!(hidden_in.len() == self.d_model, "hidden_in len != d_model");
+        self.scratch.hidden.copy_from_slice(hidden_in);
+
+        for layer_idx in start_layer..self.layers.len() {
+            self.step_layer(layer_idx)?;
+        }
+
+        let norm_f = tensor_slice(&self.file, "backbone.norm_f.weight")?;
+        rmsnorm_f32(
+            &mut self.scratch.normed,
+            &self.scratch.hidden,
+            norm_f,
+            RMS_NORM_EPS,
+        )?;
+        matvec_tensor(
+            &self.file,
+            &self.lm_head_name,
+            &mut self.scratch.logits,
+            &self.scratch.normed,
+            self.vocab_size,
+            self.d_model,
+        )?;
+
+        self.arena.record_step();
+        Ok(&self.scratch.logits)
+    }
+
+    /// Reference to the backing zero-copy `.bssm` container.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn file(&self) -> &BssmFile {
+        &self.file
+    }
+
     fn step_layer(&mut self, layer_idx: usize) -> Result<()> {
         let names = &self.layers[layer_idx];
         let d_model = self.d_model;

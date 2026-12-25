@@ -213,6 +213,23 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     pub(crate) fn bssm_cuda_stream_sync(stream: *mut c_void) -> c_int;
+
+    fn bssm_cuda_alloc_mapped(bytes: usize, out_dev_ptr: *mut *mut c_void) -> *mut c_void;
+    fn bssm_cuda_free_mapped(host_ptr: *mut c_void);
+    fn bssm_cuda_ctx_create_split(
+        cfg: *const BssmCudaConfig,
+        emb_w: *const c_void,
+        emb_bytes: usize,
+        emb_dtype: u32,
+        gpu_layers: *const BssmCudaLayerWeightsHost,
+        out_vram_weights_bytes: *mut usize,
+        out_vram_arena_bytes: *mut usize,
+    ) -> *mut BssmCudaContext;
+    fn bssm_cuda_forward_split_prefix(
+        ctx: *mut BssmCudaContext,
+        token_id: u32,
+        mapped_hidden_dev: *mut f32,
+    ) -> c_int;
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +285,58 @@ impl CudaPinnedBuffer {
 impl Drop for CudaPinnedBuffer {
     fn drop(&mut self) {
         unsafe { bssm_cuda_free_pinned(self.ptr.as_ptr() as *mut c_void) };
+    }
+}
+
+/// Safe RAII wrapper over zero-copy mapped pinned host memory (`cudaHostAllocMapped`).
+///
+/// Both the CPU (via `as_f32_slice` / `as_f32_mut_slice`) and the GPU (via
+/// `device_ptr_f32`) access the exact same physical DDR5 page over PCIe with zero
+/// extra host/device copy — ideal for the 12–16 KB `h[d_model]` activation bridge.
+pub struct CudaMappedBuffer {
+    host_ptr: NonNull<f32>,
+    dev_ptr: *mut f32,
+    len_f32: usize,
+}
+
+unsafe impl Send for CudaMappedBuffer {}
+
+impl CudaMappedBuffer {
+    pub fn alloc_f32(len_f32: usize) -> Result<Self> {
+        ensure!(len_f32 > 0, "CudaMappedBuffer len_f32 must be > 0");
+        let bytes = len_f32 * std::mem::size_of::<f32>();
+        let mut dev_raw: *mut c_void = std::ptr::null_mut();
+        let host_raw = unsafe { bssm_cuda_alloc_mapped(bytes, &mut dev_raw) };
+        let host_ptr = NonNull::new(host_raw as *mut f32)
+            .ok_or_else(|| anyhow!("cudaHostAllocMapped({bytes} bytes) failed"))?;
+        ensure!(!dev_raw.is_null(), "cudaHostGetDevicePointer returned NULL");
+        Ok(Self {
+            host_ptr,
+            dev_ptr: dev_raw as *mut f32,
+            len_f32,
+        })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.len_f32 * std::mem::size_of::<f32>()
+    }
+
+    pub fn as_f32_slice(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.host_ptr.as_ptr(), self.len_f32) }
+    }
+
+    pub fn as_f32_mut_slice(&mut self) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr.as_ptr(), self.len_f32) }
+    }
+
+    pub fn device_ptr_f32(&self) -> *mut f32 {
+        self.dev_ptr
+    }
+}
+
+impl Drop for CudaMappedBuffer {
+    fn drop(&mut self) {
+        unsafe { bssm_cuda_free_mapped(self.host_ptr.as_ptr() as *mut c_void) };
     }
 }
 
@@ -1374,6 +1443,432 @@ impl<'a> CudaPagedMambaModel<'a> {
     }
 }
 
+/// Heterogeneous Unified-Memory Split Engine combining RTX GPU VRAM (`0..gpu_layers`),
+/// a Zero-Copy `cudaHostAllocMapped` 12–16 KB activation bridge, and Multi-Core CPU AVX-512
+/// in-place execution over DDR5 zero-copy `.bssm` `mmap` (`gpu_layers..n_layers` + LM head).
+///
+/// Instead of streaming gigabytes of weights across PCIe Gen4 (~12 GB/s), cold layers
+/// compute directly in host DDR5 (~70–80 GB/s across AVX-512 cores) while hot layers run
+/// resident in GDDR6 (~192 GB/s), transferring only `h[d_model]` (4 * d_model bytes).
+pub struct HeterogeneousSplitModel {
+    cpu: crate::model::MambaModel,
+    gpu_ctx: Option<NonNull<BssmCudaContext>>,
+    mapped_hidden: CudaMappedBuffer,
+    gpu_layers: usize,
+    vram_weights_bytes: usize,
+    vram_arena_bytes: usize,
+    steps_processed: u64,
+}
+
+unsafe impl Send for HeterogeneousSplitModel {}
+
+impl Drop for HeterogeneousSplitModel {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.gpu_ctx {
+            unsafe { bssm_cuda_ctx_destroy(ctx.as_ptr()) };
+        }
+    }
+}
+
+impl HeterogeneousSplitModel {
+    /// Estimate the maximum number of prefix layers (`0..=n_layers`) whose weights +
+    /// O(1) VRAM arena fit inside `vram_budget_bytes` (leaving a 15% safety margin for
+    /// CUDA context/scratch buffers).
+    pub fn auto_gpu_layers(file: &BssmFile, vram_budget_bytes: usize) -> usize {
+        let cfg = &file.config;
+        let n_layers = cfg.n_layers as usize;
+        let d_inner = cfg.d_inner().unwrap_or(cfg.d_model as usize * 2);
+        let d_state = cfg.d_state as usize;
+        let d_conv = cfg.d_conv as usize;
+        let usable = (vram_budget_bytes * 85) / 100;
+        let per_layer_ssm_arena =
+            (d_inner * (d_conv.saturating_sub(1)) + d_inner * d_state) * std::mem::size_of::<f32>();
+
+        let mut used = 0usize;
+        let mut count = 0usize;
+        for i in 0..n_layers {
+            let prefix = format!("backbone.layers.{i}.");
+            let layer_weight_bytes: usize = file
+                .tensors()
+                .iter()
+                .filter(|t| t.name.starts_with(&prefix))
+                .map(|t| t.byte_len as usize)
+                .sum();
+            let mut layer_arena = per_layer_ssm_arena;
+            if let Some(meta) = file.tensor_f32_slice(&format!("backbone.layers.{i}.attn.meta")) {
+                if meta.len() == 4 {
+                    if let Some(q_info) = file.tensor_info(&format!("backbone.layers.{i}.attn.q_proj.weight")) {
+                        let n_heads = meta[0].round() as usize;
+                        let n_kv = meta[1].round() as usize;
+                        let win = meta[2].round() as usize;
+                        let head_dim = (q_info.shape[0] as usize) / n_heads.max(1);
+                        layer_arena += 2 * win * n_kv * head_dim * std::mem::size_of::<f32>();
+                    }
+                }
+            }
+            let next = used.saturating_add(layer_weight_bytes).saturating_add(layer_arena);
+            if next > usable {
+                break;
+            }
+            used = next;
+            count += 1;
+        }
+        count
+    }
+
+    /// Initialize heterogeneous split execution with `0..gpu_layers` resident in GPU VRAM
+    /// and `gpu_layers..n_layers` + LM head executing in-place on multi-core CPU AVX-512.
+    pub fn from_bssm_split(file: BssmFile, requested_gpu_layers: usize) -> Result<Self> {
+        let cpu = crate::model::MambaModel::from_bssm(file)?;
+        let cfg = cpu.config().clone();
+        let n_layers = cfg.n_layers as usize;
+        let gpu_layers = requested_gpu_layers.min(n_layers);
+        let d_model = cfg.d_model as usize;
+        let d_inner = cfg.d_inner().ok_or_else(|| anyhow!("d_inner overflow"))?;
+        let d_state = cfg.d_state as usize;
+        let d_conv = cfg.d_conv as usize;
+
+        let mapped_hidden = CudaMappedBuffer::alloc_f32(d_model)?;
+
+        if gpu_layers == 0 {
+            return Ok(Self {
+                cpu,
+                gpu_ctx: None,
+                mapped_hidden,
+                gpu_layers: 0,
+                vram_weights_bytes: 0,
+                vram_arena_bytes: 0,
+                steps_processed: 0,
+            });
+        }
+
+        let bssm = cpu.file();
+        let use_reversible = cfg.arch == ModelArch::ReversibleMamba2
+            || (cfg.flags & FLAG_REVERSIBLE_COUPLING) != 0;
+
+        let mut dt_rank = 0usize;
+        for i in 0..n_layers {
+            if let Some(dt_proj) = bssm.tensor_info(&format!("backbone.layers.{i}.mixer.dt_proj.weight")) {
+                dt_rank = dt_proj.shape[1] as usize;
+                break;
+            }
+        }
+
+        let mut host_layers = Vec::with_capacity(gpu_layers);
+        let mut max_d_ff = 0u32;
+        let mut max_q_dim = 0u32;
+        let mut max_kv_dim = 0u32;
+        let mut max_attn_window = 0u32;
+        let mut num_hybrid_layers = 0u32;
+
+        for i in 0..gpu_layers {
+            let p = format!("backbone.layers.{i}");
+            let gate_name = format!("{p}.mlp.gate_proj.weight");
+            let (
+                d_ff,
+                post_norm_w,
+                gate_proj_w,
+                gate_proj_bytes,
+                gate_proj_dtype,
+                up_proj_w,
+                up_proj_bytes,
+                up_proj_dtype,
+                down_proj_w,
+                down_proj_bytes,
+                down_proj_dtype,
+            ) = if let Some(gate_info) = bssm.tensor_info(&gate_name) {
+                let d_ff_u = gate_info.shape[0] as u32;
+                max_d_ff = max_d_ff.max(d_ff_u);
+                let pn = require_f32_ptr(bssm, &format!("{p}.mlp.post_norm.weight"))?;
+                let (gb, gdt) = require_raw_tensor(bssm, &gate_name)?;
+                let (ub, udt) = require_raw_tensor(bssm, &format!("{p}.mlp.up_proj.weight"))?;
+                let (db, ddt) = require_raw_tensor(bssm, &format!("{p}.mlp.down_proj.weight"))?;
+                (
+                    d_ff_u,
+                    pn,
+                    gb.as_ptr() as *const c_void,
+                    gb.len(),
+                    gdt,
+                    ub.as_ptr() as *const c_void,
+                    ub.len(),
+                    udt,
+                    db.as_ptr() as *const c_void,
+                    db.len(),
+                    ddt,
+                )
+            } else {
+                (
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            };
+
+            let q_name = format!("{p}.attn.q_proj.weight");
+            if let Some(q_info) = bssm.tensor_info(&q_name) {
+                let meta = bssm
+                    .tensor_f32_slice(&format!("{p}.attn.meta"))
+                    .ok_or_else(|| anyhow!("missing {p}.attn.meta"))?;
+                let attn_n_heads = meta[0].round() as u32;
+                let attn_n_kv_heads = meta[1].round() as u32;
+                let attn_window_size = meta[2].round() as u32;
+                let attn_rope_theta = meta[3];
+                let q_dim = q_info.shape[0] as u32;
+                let attn_head_dim = q_dim / attn_n_heads;
+                let kv_dim = attn_n_kv_heads * attn_head_dim;
+
+                let (qb, qdt) = require_raw_tensor(bssm, &q_name)?;
+                let (kb, kdt) = require_raw_tensor(bssm, &format!("{p}.attn.k_proj.weight"))?;
+                let (vb, vdt) = require_raw_tensor(bssm, &format!("{p}.attn.v_proj.weight"))?;
+                let (ob, odt) = require_raw_tensor(bssm, &format!("{p}.attn.o_proj.weight"))?;
+
+                let slot_idx = num_hybrid_layers;
+                num_hybrid_layers += 1;
+                max_q_dim = max_q_dim.max(q_dim);
+                max_kv_dim = max_kv_dim.max(kv_dim);
+                max_attn_window = max_attn_window.max(attn_window_size);
+
+                host_layers.push(BssmCudaLayerWeightsHost {
+                    is_hybrid_attn: 1,
+                    hybrid_slot_idx: slot_idx,
+                    norm_w: require_f32_ptr(bssm, &format!("{p}.norm.weight"))?,
+                    in_proj_w: std::ptr::null(),
+                    in_proj_bytes: 0,
+                    in_proj_dtype: 0,
+                    conv1d_w: std::ptr::null(),
+                    conv1d_b: std::ptr::null(),
+                    x_proj_w: std::ptr::null(),
+                    x_proj_bytes: 0,
+                    x_proj_dtype: 0,
+                    dt_proj_w: std::ptr::null(),
+                    dt_proj_bytes: 0,
+                    dt_proj_dtype: 0,
+                    dt_proj_b: std::ptr::null(),
+                    a_log: std::ptr::null(),
+                    d_skip: std::ptr::null(),
+                    out_proj_w: std::ptr::null(),
+                    out_proj_bytes: 0,
+                    out_proj_dtype: 0,
+                    attn_n_heads,
+                    attn_n_kv_heads,
+                    attn_head_dim,
+                    attn_window_size,
+                    attn_rope_theta,
+                    q_proj_w: qb.as_ptr() as *const c_void,
+                    q_proj_bytes: qb.len(),
+                    q_proj_dtype: qdt,
+                    q_proj_b: optional_f32_ptr(bssm, &format!("{p}.attn.q_proj.bias"))?,
+                    k_proj_w: kb.as_ptr() as *const c_void,
+                    k_proj_bytes: kb.len(),
+                    k_proj_dtype: kdt,
+                    k_proj_b: optional_f32_ptr(bssm, &format!("{p}.attn.k_proj.bias"))?,
+                    v_proj_w: vb.as_ptr() as *const c_void,
+                    v_proj_bytes: vb.len(),
+                    v_proj_dtype: vdt,
+                    v_proj_b: optional_f32_ptr(bssm, &format!("{p}.attn.v_proj.bias"))?,
+                    o_proj_w: ob.as_ptr() as *const c_void,
+                    o_proj_bytes: ob.len(),
+                    o_proj_dtype: odt,
+                    d_ff,
+                    post_norm_w,
+                    gate_proj_w,
+                    gate_proj_bytes,
+                    gate_proj_dtype,
+                    up_proj_w,
+                    up_proj_bytes,
+                    up_proj_dtype,
+                    down_proj_w,
+                    down_proj_bytes,
+                    down_proj_dtype,
+                });
+            } else {
+                let (in_b, in_dt) = require_raw_tensor(bssm, &format!("{p}.mixer.in_proj.weight"))?;
+                let (xp_b, xp_dt) = require_raw_tensor(bssm, &format!("{p}.mixer.x_proj.weight"))?;
+                let (dt_b, dt_dt) = require_raw_tensor(bssm, &format!("{p}.mixer.dt_proj.weight"))?;
+                let (op_b, op_dt) = require_raw_tensor(bssm, &format!("{p}.mixer.out_proj.weight"))?;
+
+                host_layers.push(BssmCudaLayerWeightsHost {
+                    is_hybrid_attn: 0,
+                    hybrid_slot_idx: 0,
+                    norm_w: require_f32_ptr(bssm, &format!("{p}.norm.weight"))?,
+                    in_proj_w: in_b.as_ptr() as *const c_void,
+                    in_proj_bytes: in_b.len(),
+                    in_proj_dtype: in_dt,
+                    conv1d_w: require_f32_ptr(bssm, &format!("{p}.mixer.conv1d.weight"))?,
+                    conv1d_b: optional_f32_ptr(bssm, &format!("{p}.mixer.conv1d.bias"))?,
+                    x_proj_w: xp_b.as_ptr() as *const c_void,
+                    x_proj_bytes: xp_b.len(),
+                    x_proj_dtype: xp_dt,
+                    dt_proj_w: dt_b.as_ptr() as *const c_void,
+                    dt_proj_bytes: dt_b.len(),
+                    dt_proj_dtype: dt_dt,
+                    dt_proj_b: optional_f32_ptr(bssm, &format!("{p}.mixer.dt_proj.bias"))?,
+                    a_log: require_f32_ptr(bssm, &format!("{p}.mixer.A_log"))?,
+                    d_skip: optional_f32_ptr(bssm, &format!("{p}.mixer.D"))?,
+                    out_proj_w: op_b.as_ptr() as *const c_void,
+                    out_proj_bytes: op_b.len(),
+                    out_proj_dtype: op_dt,
+                    attn_n_heads: 0,
+                    attn_n_kv_heads: 0,
+                    attn_head_dim: 0,
+                    attn_window_size: 0,
+                    attn_rope_theta: 10000.0,
+                    q_proj_w: std::ptr::null(),
+                    q_proj_bytes: 0,
+                    q_proj_dtype: 0,
+                    q_proj_b: std::ptr::null(),
+                    k_proj_w: std::ptr::null(),
+                    k_proj_bytes: 0,
+                    k_proj_dtype: 0,
+                    k_proj_b: std::ptr::null(),
+                    v_proj_w: std::ptr::null(),
+                    v_proj_bytes: 0,
+                    v_proj_dtype: 0,
+                    v_proj_b: std::ptr::null(),
+                    o_proj_w: std::ptr::null(),
+                    o_proj_bytes: 0,
+                    o_proj_dtype: 0,
+                    d_ff,
+                    post_norm_w,
+                    gate_proj_w,
+                    gate_proj_bytes,
+                    gate_proj_dtype,
+                    up_proj_w,
+                    up_proj_bytes,
+                    up_proj_dtype,
+                    down_proj_w,
+                    down_proj_bytes,
+                    down_proj_dtype,
+                });
+            }
+        }
+
+        // Keep embeddings & lm_head in zero-copy DDR5 mmap so 100% of VRAM serves hot layers!
+        let cuda_cfg = BssmCudaConfig {
+            n_layers: gpu_layers as u32,
+            d_model: d_model as u32,
+            d_inner: d_inner as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            dt_rank: dt_rank as u32,
+            max_d_ff,
+            max_q_dim,
+            max_kv_dim,
+            max_attn_window,
+            num_hybrid_layers,
+            vocab_size: 0, // LM head runs in DDR5 AVX-512; saves VRAM for logits buffer
+            use_reversible: u32::from(use_reversible),
+            tied_embeddings: 0,
+            rms_norm_eps: RMS_NORM_EPS,
+        };
+
+        let mut vram_weights_bytes = 0usize;
+        let mut vram_arena_bytes = 0usize;
+        let raw_ctx = unsafe {
+            bssm_cuda_ctx_create_split(
+                &cuda_cfg,
+                std::ptr::null(),
+                0,
+                0,
+                host_layers.as_ptr(),
+                &mut vram_weights_bytes,
+                &mut vram_arena_bytes,
+            )
+        };
+        let gpu_ctx = NonNull::new(raw_ctx).ok_or_else(|| {
+            anyhow!("bssm_cuda_ctx_create_split failed for gpu_layers={gpu_layers}")
+        })?;
+
+        Ok(Self {
+            cpu,
+            gpu_ctx: Some(gpu_ctx),
+            mapped_hidden,
+            gpu_layers,
+            vram_weights_bytes,
+            vram_arena_bytes,
+            steps_processed: 0,
+        })
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        self.cpu.config()
+    }
+
+    pub fn gpu_layers(&self) -> usize {
+        self.gpu_layers
+    }
+
+    pub fn cpu_layers(&self) -> usize {
+        (self.cpu.config().n_layers as usize).saturating_sub(self.gpu_layers)
+    }
+
+    pub fn vram_weights_bytes(&self) -> usize {
+        self.vram_weights_bytes
+    }
+
+    pub fn vram_arena_bytes(&self) -> usize {
+        self.vram_arena_bytes
+    }
+
+    pub fn cpu_arena_bytes(&self) -> usize {
+        self.cpu.arena().memory_bytes()
+    }
+
+    pub fn mapped_bridge_bytes(&self) -> usize {
+        self.mapped_hidden.byte_len()
+    }
+
+    pub fn steps_processed(&self) -> u64 {
+        self.steps_processed
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        if let Some(ctx) = self.gpu_ctx {
+            let rc = unsafe { bssm_cuda_ctx_reset(ctx.as_ptr()) };
+            ensure!(rc == 0, "bssm_cuda_ctx_reset failed (code {rc})");
+        }
+        self.cpu.reset();
+        self.steps_processed = 0;
+        Ok(())
+    }
+
+    /// Execute one token heterogeneously:
+    /// 1) CPU zero-copy embedding lookup into `cudaHostAllocMapped` bridge (12–16 KB)
+    /// 2) GPU RTX CUDA stream runs hot layers `0..gpu_layers` and writes back to mapped bridge
+    /// 3) Multi-core CPU AVX-512 runs cold layers `gpu_layers..n_layers` + norm_f + LM head in DDR5
+    pub fn forward_token(&mut self, token_id: u32) -> Result<&[f32]> {
+        if let Some(ctx) = self.gpu_ctx {
+            self.cpu
+                .load_embedding_into(token_id, self.mapped_hidden.as_f32_mut_slice())?;
+            let rc = unsafe {
+                bssm_cuda_forward_split_prefix(
+                    ctx.as_ptr(),
+                    token_id,
+                    self.mapped_hidden.device_ptr_f32(),
+                )
+            };
+            ensure!(rc == 0, "bssm_cuda_forward_split_prefix failed (code {rc})");
+            let logits = self
+                .cpu
+                .forward_tail_from_hidden(self.gpu_layers, self.mapped_hidden.as_f32_slice())?;
+            self.steps_processed += 1;
+            Ok(logits)
+        } else {
+            let logits = self.cpu.forward_token(token_id)?;
+            self.steps_processed += 1;
+            Ok(logits)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1751,6 +2246,27 @@ mod tests {
             let r_pgd = paged.forward_token(3).unwrap().to_vec();
             assert!(r_cpu.iter().zip(r_gpu.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-4);
             assert!(r_cpu.iter().zip(r_pgd.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-4);
+
+            // Heterogeneous Split Engine parity across gpu_layers = 0, 1, 2 (Mamba on GPU + Hybrid SWA on CPU, and both on GPU)
+            for gl in [0usize, 1, 2] {
+                cpu.reset();
+                let f_split = BssmFile::open(path, false).unwrap();
+                let mut split = HeterogeneousSplitModel::from_bssm_split(f_split, gl).unwrap();
+                assert_eq!(split.gpu_layers(), gl);
+                assert_eq!(split.cpu_layers(), 2 - gl);
+                assert_eq!(split.mapped_bridge_bytes(), d_model * 4);
+                for (step, &tok) in seq.iter().enumerate() {
+                    let l_cpu = cpu.forward_token(tok).unwrap().to_vec();
+                    let l_spl = split.forward_token(tok).unwrap().to_vec();
+                    let diff = l_cpu.iter().zip(l_spl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(diff < 1e-4, "step {step} split(gpu_layers={gl}) parity mismatch: {diff}");
+                }
+                cpu.reset();
+                split.reset().unwrap();
+                let r_cpu = cpu.forward_token(3).unwrap().to_vec();
+                let r_spl = split.forward_token(3).unwrap().to_vec();
+                assert!(r_cpu.iter().zip(r_spl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) < 1e-4);
+            }
         }
     }
 }

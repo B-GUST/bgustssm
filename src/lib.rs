@@ -20,8 +20,8 @@ pub use arena::SsmStateArena;
 pub use convert::convert_hf_dir_to_bssm;
 #[cfg(feature = "cuda")]
 pub use cuda::{
-    cuda_device_info, CudaDeviceBuffer, CudaDeviceInfo, CudaMambaModel, CudaPagedMambaModel,
-    CudaPinnedBuffer, CudaStream,
+    cuda_device_info, CudaDeviceBuffer, CudaDeviceInfo, CudaMambaModel, CudaMappedBuffer,
+    CudaPagedMambaModel, CudaPinnedBuffer, CudaStream, HeterogeneousSplitModel,
 };
 pub use eval::{
     compare_reports, compute_repetition_ratio, evaluate_assertion, run_eval_suite, Assertion,

@@ -109,11 +109,16 @@ pub fn matvec_f32(out: &mut [f32], weight: &[f32], x: &[f32], rows: usize, cols:
     ensure!(out.len() == rows, "matvec_f32 out length != rows");
     ensure!(x.len() == cols, "matvec_f32 x length != cols");
     ensure!(weight.len() == rows * cols, "matvec_f32 weight length != rows * cols");
-    unsafe { bssm_matvec_f32(out.as_mut_ptr(), weight.as_ptr(), x.as_ptr(), rows, cols) };
+    let pool = matvec_pool();
+    if pool.threads > 1 && rows >= 256 && rows.saturating_mul(cols) >= 131_072 {
+        pool.run_f32(out, weight, x, rows, cols);
+    } else {
+        unsafe { bssm_matvec_f32(out.as_mut_ptr(), weight.as_ptr(), x.as_ptr(), rows, cols) };
+    }
     Ok(())
 }
 
-/// On-the-fly quantized SIMD GEMV for `Q8_0` or `Q4_0` weights.
+/// On-the-fly quantized SIMD GEMV for `Q8_0` or `Q4_0` weights (multi-core AVX-512/AVX2).
 pub fn matvec_quant_f32(
     dtype: DType,
     out: &mut [f32],
@@ -132,10 +137,206 @@ pub fn matvec_quant_f32(
     };
     ensure!(cols.is_multiple_of(QK), "quantized matvec cols must be multiple of {QK}");
     ensure!(out.len() == rows && x.len() == cols, "quantized matvec io mismatch");
-    let expected = rows * (cols / QK) * block_bytes;
+    let row_bytes = (cols / QK) * block_bytes;
+    let expected = rows * row_bytes;
     ensure!(weight.len() == expected, "quantized matvec weight bytes mismatch");
-    unsafe { kernel(out.as_mut_ptr(), weight.as_ptr(), x.as_ptr(), rows, cols) };
+    let pool = matvec_pool();
+    if pool.threads > 1 && rows >= 256 && rows.saturating_mul(cols) >= 131_072 {
+        pool.run_quant(kernel, out, weight, x, rows, cols, row_bytes);
+    } else {
+        unsafe { kernel(out.as_mut_ptr(), weight.as_ptr(), x.as_ptr(), rows, cols) };
+    }
     Ok(())
+}
+
+/// Zero-dependency persistent worker threadpool for saturating host DDR5 bandwidth
+/// across multi-core AVX-512/AVX2 during CPU / heterogeneous split inference.
+#[derive(Clone, Copy)]
+enum MatvecJobKind {
+    F32 {
+        out: usize,
+        weight: usize,
+        x: usize,
+        rows: usize,
+        cols: usize,
+    },
+    Quant {
+        kernel: unsafe extern "C" fn(*mut f32, *const u8, *const f32, usize, usize),
+        out: usize,
+        weight: usize,
+        x: usize,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    },
+}
+
+struct PoolState {
+    gen: u64,
+    job: Option<MatvecJobKind>,
+}
+
+struct MatvecPool {
+    threads: usize,
+    state: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar)>,
+    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    run_lock: std::sync::Mutex<()>,
+}
+
+fn matvec_pool() -> &'static MatvecPool {
+    static POOL: std::sync::OnceLock<MatvecPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let default_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 6))
+            .unwrap_or(4);
+        let threads = std::env::var("BGUST_CPU_CORES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 32))
+            .unwrap_or(default_threads);
+
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(PoolState { gen: 0, job: None }),
+            std::sync::Condvar::new(),
+        ));
+        let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        for worker_idx in 1..threads {
+            let st = std::sync::Arc::clone(&state);
+            let rem = std::sync::Arc::clone(&remaining);
+            let _ = std::thread::Builder::new()
+                .name(format!("bgustssm-cpu-{worker_idx}"))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*st;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.gen == seen_gen {
+                                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_gen = guard.gen;
+                            guard.job
+                        };
+                        if let Some(j) = job {
+                            execute_chunk(j, worker_idx, threads);
+                        }
+                        rem.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    }
+                });
+        }
+
+        MatvecPool {
+            threads,
+            state,
+            remaining,
+            run_lock: std::sync::Mutex::new(()),
+        }
+    })
+}
+
+#[inline]
+fn execute_chunk(job: MatvecJobKind, tid: usize, threads: usize) {
+    match job {
+        MatvecJobKind::F32 {
+            out,
+            weight,
+            x,
+            rows,
+            cols,
+        } => {
+            let chunk = rows.div_ceil(threads);
+            let r0 = (tid * chunk).min(rows);
+            let r1 = (r0 + chunk).min(rows);
+            if r0 < r1 {
+                unsafe {
+                    bssm_matvec_f32(
+                        (out as *mut f32).add(r0),
+                        (weight as *const f32).add(r0 * cols),
+                        x as *const f32,
+                        r1 - r0,
+                        cols,
+                    );
+                }
+            }
+        }
+        MatvecJobKind::Quant {
+            kernel,
+            out,
+            weight,
+            x,
+            rows,
+            cols,
+            row_bytes,
+        } => {
+            let chunk = rows.div_ceil(threads);
+            let r0 = (tid * chunk).min(rows);
+            let r1 = (r0 + chunk).min(rows);
+            if r0 < r1 {
+                unsafe {
+                    kernel(
+                        (out as *mut f32).add(r0),
+                        (weight as *const u8).add(r0 * row_bytes),
+                        x as *const f32,
+                        r1 - r0,
+                        cols,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl MatvecPool {
+    fn dispatch(&self, job: MatvecJobKind) {
+        let _serial = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let workers = self.threads - 1;
+        self.remaining
+            .store(workers, std::sync::atomic::Ordering::Release);
+        {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.job = Some(job);
+            guard.gen = guard.gen.wrapping_add(1);
+            cv.notify_all();
+        }
+        execute_chunk(job, 0, self.threads);
+        while self.remaining.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn run_f32(&self, out: &mut [f32], weight: &[f32], x: &[f32], rows: usize, cols: usize) {
+        self.dispatch(MatvecJobKind::F32 {
+            out: out.as_mut_ptr() as usize,
+            weight: weight.as_ptr() as usize,
+            x: x.as_ptr() as usize,
+            rows,
+            cols,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_quant(
+        &self,
+        kernel: unsafe extern "C" fn(*mut f32, *const u8, *const f32, usize, usize),
+        out: &mut [f32],
+        weight: &[u8],
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    ) {
+        self.dispatch(MatvecJobKind::Quant {
+            kernel,
+            out: out.as_mut_ptr() as usize,
+            weight: weight.as_ptr() as usize,
+            x: x.as_ptr() as usize,
+            rows,
+            cols,
+            row_bytes,
+        });
+    }
 }
 
 /// Dequantize a single `Q8_0` or `Q4_0` row into `out`.

@@ -112,6 +112,9 @@ enum Command {
         /// Host pinned RAM budget in MiB when `--vram-mib` is set.
         #[arg(long, default_value_t = 2048)]
         ram_mib: usize,
+        /// Optional heterogeneous split layer count (`0..=n_layers` on RTX CUDA, remainder in-place on multi-core CPU AVX-512 via `cudaHostAllocMapped`).
+        #[arg(long)]
+        gpu_layers: Option<usize>,
     },
     /// Benchmark Colibri-style 3-tier paging (VRAM <-> Pinned RAM <-> NVMe mmap) under strict budgets.
     PagerBench {
@@ -301,6 +304,7 @@ fn main() -> Result<()> {
             device,
             vram_mib,
             ram_mib,
+            gpu_layers,
         } => {
             let file = BssmFile::open(&model, false)?;
             let mut sampler = Sampler::new(42, SamplingParams::default());
@@ -308,6 +312,7 @@ fn main() -> Result<()> {
 
             match device {
                 DeviceArg::Cpu => {
+                    let _ = (vram_mib, ram_mib, gpu_layers);
                     let mut engine = MambaModel::from_bssm(file)?;
                     let arena_before = engine.arena().memory_bytes();
                     let t0 = Instant::now();
@@ -336,7 +341,46 @@ fn main() -> Result<()> {
                     #[cfg(feature = "cuda")]
                     {
                         let info = bgustssm::cuda_device_info()?;
-                        if let Some(v_mib) = vram_mib {
+                        if let Some(gl) = gpu_layers {
+                            let mut engine =
+                                bgustssm::HeterogeneousSplitModel::from_bssm_split(file, gl)?;
+                            let arena_before =
+                                engine.vram_arena_bytes() + engine.cpu_arena_bytes();
+                            let _ = engine.forward_token(tok)?;
+                            engine.reset()?;
+                            let t0 = Instant::now();
+                            for _ in 0..steps {
+                                let logits = engine.forward_token(tok)?;
+                                tok = sampler.sample(logits)?;
+                            }
+                            let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+                            let arena_after =
+                                engine.vram_arena_bytes() + engine.cpu_arena_bytes();
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "backend": format!(
+                                        "heterogeneous-split/{} (sm_{}{}) + cpu/{}",
+                                        info.name,
+                                        info.compute_capability.0,
+                                        info.compute_capability.1,
+                                        simd_backend_name()
+                                    ),
+                                    "arch": engine.config().arch,
+                                    "quant": engine.config().quant,
+                                    "gpu_layers": engine.gpu_layers(),
+                                    "cpu_layers": engine.cpu_layers(),
+                                    "vram_weights_bytes": engine.vram_weights_bytes(),
+                                    "mapped_bridge_bytes": engine.mapped_bridge_bytes(),
+                                    "steps": steps,
+                                    "elapsed_secs": elapsed,
+                                    "tokens_per_sec": steps as f64 / elapsed,
+                                    "o1_state_arena_bytes_before": arena_before,
+                                    "o1_state_arena_bytes_after": arena_after,
+                                    "state_memory_constant": arena_before == arena_after,
+                                }))?
+                            );
+                        } else if let Some(v_mib) = vram_mib {
                             let mut engine = bgustssm::CudaPagedMambaModel::from_bssm_paged(
                                 &file,
                                 PagerConfig {

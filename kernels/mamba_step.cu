@@ -313,6 +313,17 @@ __global__ void kernel_silu_mul(
     out[i] = silu_dev(gate[i]) * up[i];
 }
 
+/* Zero-copy f32 vector transfer between VRAM d_hidden and mapped pinned DDR5 bridge */
+__global__ void kernel_copy_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    uint32_t n
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = src[i];
+}
+
 /* Exact HuggingFace NeoX-style RoPE in-place over [n_heads, head_dim] */
 __global__ void kernel_rope_neox(
     float* __restrict__ x,
@@ -601,8 +612,6 @@ bool alloc_arena_and_scratch(BssmCudaContext* ctx, size_t* out_vram_arena_bytes)
     ctx->kv_total_bytes = static_cast<size_t>(cfg->num_hybrid_layers) * ctx->kv_ring_stride * sizeof(float);
 
     bool ok =
-        cudaMalloc(&ctx->conv_states, ctx->conv_total_bytes) == cudaSuccess &&
-        cudaMalloc(&ctx->ssm_states, ctx->ssm_total_bytes) == cudaSuccess &&
         cudaMalloc(&ctx->d_hidden, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
         cudaMalloc(&ctx->d_normed, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
         cudaMalloc(&ctx->d_xz, static_cast<size_t>(2 * cfg->d_inner) * sizeof(float)) == cudaSuccess &&
@@ -611,8 +620,17 @@ bool alloc_arena_and_scratch(BssmCudaContext* ctx, size_t* out_vram_arena_bytes)
         cudaMalloc(&ctx->d_x_dbl, static_cast<size_t>(cfg->dt_rank + 2 * cfg->d_state) * sizeof(float)) == cudaSuccess &&
         cudaMalloc(&ctx->d_dt_raw, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
         cudaMalloc(&ctx->d_ssm_y, static_cast<size_t>(cfg->d_inner) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_layer_out, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess &&
-        cudaMalloc(&ctx->d_logits, static_cast<size_t>(cfg->vocab_size) * sizeof(float)) == cudaSuccess;
+        cudaMalloc(&ctx->d_layer_out, static_cast<size_t>(cfg->d_model) * sizeof(float)) == cudaSuccess;
+
+    if (ok && ctx->conv_total_bytes > 0) {
+        ok = cudaMalloc(&ctx->conv_states, ctx->conv_total_bytes) == cudaSuccess;
+    }
+    if (ok && ctx->ssm_total_bytes > 0) {
+        ok = cudaMalloc(&ctx->ssm_states, ctx->ssm_total_bytes) == cudaSuccess;
+    }
+    if (ok && cfg->vocab_size > 0) {
+        ok = cudaMalloc(&ctx->d_logits, static_cast<size_t>(cfg->vocab_size) * sizeof(float)) == cudaSuccess;
+    }
 
     if (ok && cfg->num_hybrid_layers > 0 && ctx->kv_total_bytes > 0) {
         ok = cudaMalloc(&ctx->kv_k_rings, ctx->kv_total_bytes) == cudaSuccess &&
@@ -1038,8 +1056,12 @@ BssmCudaContext* bssm_cuda_ctx_create_paged(
 
 int bssm_cuda_ctx_reset(BssmCudaContext* ctx) {
     if (!ctx) return -1;
-    if (cudaMemsetAsync(ctx->conv_states, 0, ctx->conv_total_bytes, ctx->stream) != cudaSuccess) return -2;
-    if (cudaMemsetAsync(ctx->ssm_states, 0, ctx->ssm_total_bytes, ctx->stream) != cudaSuccess) return -3;
+    if (ctx->conv_states && ctx->conv_total_bytes > 0) {
+        if (cudaMemsetAsync(ctx->conv_states, 0, ctx->conv_total_bytes, ctx->stream) != cudaSuccess) return -2;
+    }
+    if (ctx->ssm_states && ctx->ssm_total_bytes > 0) {
+        if (cudaMemsetAsync(ctx->ssm_states, 0, ctx->ssm_total_bytes, ctx->stream) != cudaSuccess) return -3;
+    }
     if (ctx->kv_k_rings && ctx->kv_total_bytes > 0) {
         if (cudaMemsetAsync(ctx->kv_k_rings, 0, ctx->kv_total_bytes, ctx->stream) != cudaSuccess) return -5;
         if (cudaMemsetAsync(ctx->kv_v_rings, 0, ctx->kv_total_bytes, ctx->stream) != cudaSuccess) return -6;
@@ -1213,6 +1235,162 @@ int bssm_cuda_memcpy_d2h_async(void* dst_host, const void* src_dev, size_t bytes
 int bssm_cuda_stream_sync(void* stream) {
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     return (cudaStreamSynchronize(st) == cudaSuccess) ? 0 : -1;
+}
+
+/* --- Heterogeneous Unified-Memory Split Engine (Zero-Copy Mapped Pinned Bridge) --- */
+void* bssm_cuda_alloc_mapped(size_t bytes, void** out_dev_ptr) {
+    if (bytes == 0 || !out_dev_ptr) return nullptr;
+    void* host_ptr = nullptr;
+    if (cudaHostAlloc(&host_ptr, bytes, cudaHostAllocMapped) != cudaSuccess) {
+        return nullptr;
+    }
+    void* dev_ptr = nullptr;
+    if (cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) != cudaSuccess) {
+        cudaFreeHost(host_ptr);
+        return nullptr;
+    }
+    *out_dev_ptr = dev_ptr;
+    return host_ptr;
+}
+
+void bssm_cuda_free_mapped(void* host_ptr) {
+    if (host_ptr) cudaFreeHost(host_ptr);
+}
+
+BssmCudaContext* bssm_cuda_ctx_create_split(
+    const BssmCudaConfig* cfg,
+    const void* emb_w,
+    size_t emb_bytes,
+    uint32_t emb_dtype,
+    const BssmCudaLayerWeightsHost* gpu_layers,
+    size_t* out_vram_weights_bytes,
+    size_t* out_vram_arena_bytes
+) {
+    if (!cfg) return nullptr;
+    if (cfg->n_layers > 0 && !gpu_layers) return nullptr;
+
+    BssmCudaContext* ctx = new BssmCudaContext();
+    ctx->cfg = *cfg;
+    ctx->emb_dtype = emb_dtype;
+
+    if (cudaStreamCreate(&ctx->stream) != cudaSuccess) {
+        bssm_cuda_ctx_destroy(ctx);
+        return nullptr;
+    }
+
+    size_t vram_weights = 0;
+    if (emb_w && emb_bytes > 0) {
+        if (!upload_buf(&ctx->emb_w, emb_w, emb_bytes, &vram_weights)) {
+            bssm_cuda_ctx_destroy(ctx);
+            return nullptr;
+        }
+    }
+
+    if (cfg->n_layers > 0) {
+        ctx->layers = new DeviceLayer[cfg->n_layers]();
+        for (uint32_t i = 0; i < cfg->n_layers; ++i) {
+            const BssmCudaLayerWeightsHost& h = gpu_layers[i];
+            DeviceLayer& d = ctx->layers[i];
+            d.is_hybrid_attn = h.is_hybrid_attn;
+            d.hybrid_slot_idx = h.hybrid_slot_idx;
+            d.in_proj_dtype = h.in_proj_dtype;
+            d.x_proj_dtype = h.x_proj_dtype;
+            d.dt_proj_dtype = h.dt_proj_dtype;
+            d.out_proj_dtype = h.out_proj_dtype;
+            d.attn_n_heads = h.attn_n_heads;
+            d.attn_n_kv_heads = h.attn_n_kv_heads;
+            d.attn_head_dim = h.attn_head_dim;
+            d.attn_window_size = h.attn_window_size;
+            d.attn_rope_theta = h.attn_rope_theta;
+            d.q_proj_dtype = h.q_proj_dtype;
+            d.k_proj_dtype = h.k_proj_dtype;
+            d.v_proj_dtype = h.v_proj_dtype;
+            d.o_proj_dtype = h.o_proj_dtype;
+            d.d_ff = h.d_ff;
+            d.gate_proj_dtype = h.gate_proj_dtype;
+            d.up_proj_dtype = h.up_proj_dtype;
+            d.down_proj_dtype = h.down_proj_dtype;
+
+            bool ok = upload_buf(&d.norm_w, h.norm_w, static_cast<size_t>(cfg->d_model) * sizeof(float), &vram_weights);
+            if (ok && h.is_hybrid_attn != 0) {
+                size_t q_dim = static_cast<size_t>(h.attn_n_heads) * h.attn_head_dim;
+                size_t kv_dim = static_cast<size_t>(h.attn_n_kv_heads) * h.attn_head_dim;
+                ok = upload_buf(&d.q_proj_w, h.q_proj_w, h.q_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.q_proj_b, h.q_proj_b, h.q_proj_b ? q_dim * sizeof(float) : 0, &vram_weights) &&
+                     upload_buf(&d.k_proj_w, h.k_proj_w, h.k_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.k_proj_b, h.k_proj_b, h.k_proj_b ? kv_dim * sizeof(float) : 0, &vram_weights) &&
+                     upload_buf(&d.v_proj_w, h.v_proj_w, h.v_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.v_proj_b, h.v_proj_b, h.v_proj_b ? kv_dim * sizeof(float) : 0, &vram_weights) &&
+                     upload_buf(&d.o_proj_w, h.o_proj_w, h.o_proj_bytes, &vram_weights);
+            } else if (ok) {
+                ok = upload_buf(&d.in_proj_w, h.in_proj_w, h.in_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.conv1d_w, h.conv1d_w, static_cast<size_t>(cfg->d_inner) * cfg->d_conv * sizeof(float), &vram_weights) &&
+                     upload_buf(&d.conv1d_b, h.conv1d_b, h.conv1d_b ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
+                     upload_buf(&d.x_proj_w, h.x_proj_w, h.x_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.dt_proj_w, h.dt_proj_w, h.dt_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.dt_proj_b, h.dt_proj_b, h.dt_proj_b ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
+                     upload_buf(&d.a_log, h.a_log, static_cast<size_t>(cfg->d_inner) * cfg->d_state * sizeof(float), &vram_weights) &&
+                     upload_buf(&d.d_skip, h.d_skip, h.d_skip ? static_cast<size_t>(cfg->d_inner) * sizeof(float) : 0, &vram_weights) &&
+                     upload_buf(&d.out_proj_w, h.out_proj_w, h.out_proj_bytes, &vram_weights);
+            }
+
+            if (ok && h.d_ff > 0) {
+                ok = upload_buf(&d.post_norm_w, h.post_norm_w, static_cast<size_t>(cfg->d_model) * sizeof(float), &vram_weights) &&
+                     upload_buf(&d.gate_proj_w, h.gate_proj_w, h.gate_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.up_proj_w, h.up_proj_w, h.up_proj_bytes, &vram_weights) &&
+                     upload_buf(&d.down_proj_w, h.down_proj_w, h.down_proj_bytes, &vram_weights);
+            }
+
+            if (!ok) {
+                bssm_cuda_ctx_destroy(ctx);
+                return nullptr;
+            }
+        }
+    }
+
+    if (!alloc_arena_and_scratch(ctx, out_vram_arena_bytes) || bssm_cuda_ctx_reset(ctx) != 0) {
+        bssm_cuda_ctx_destroy(ctx);
+        return nullptr;
+    }
+
+    if (out_vram_weights_bytes) *out_vram_weights_bytes = vram_weights;
+    return ctx;
+}
+
+int bssm_cuda_forward_split_prefix(
+    BssmCudaContext* ctx,
+    uint32_t token_id,
+    float* mapped_hidden_dev
+) {
+    if (!ctx || !mapped_hidden_dev) return -1;
+    const BssmCudaConfig& c = ctx->cfg;
+    cudaStream_t st = ctx->stream;
+    uint32_t blk_dmodel = (c.d_model + 255u) / 256u;
+
+    if (ctx->emb_w) {
+        kernel_embed_lookup<<<blk_dmodel, 256, 0, st>>>(
+            ctx->d_hidden, ctx->emb_w, ctx->emb_dtype, token_id, c.d_model
+        );
+    } else {
+        kernel_copy_f32<<<blk_dmodel, 256, 0, st>>>(
+            ctx->d_hidden, mapped_hidden_dev, c.d_model
+        );
+    }
+
+    for (uint32_t i = 0; i < c.n_layers; ++i) {
+        BssmCudaLayerWeightsDev view = to_dev_view(ctx->layers[i]);
+        launch_layer_kernels(ctx, i, view);
+    }
+
+    kernel_copy_f32<<<blk_dmodel, 256, 0, st>>>(
+        mapped_hidden_dev, ctx->d_hidden, c.d_model
+    );
+
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        return -2;
+    }
+    ctx->step_pos += 1;
+    return 0;
 }
 
 } // extern "C"

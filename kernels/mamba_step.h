@@ -225,6 +225,37 @@ int   bssm_cuda_memcpy_h2d_async(void* dst_dev, const void* src_host, size_t byt
 int   bssm_cuda_memcpy_d2h_async(void* dst_host, const void* src_dev, size_t bytes, void* stream);
 int   bssm_cuda_stream_sync(void* stream);
 
+/* --- Heterogeneous Unified-Memory Split Engine (Zero-Copy Mapped Pinned Bridge) --- */
+void* bssm_cuda_alloc_mapped(size_t bytes, void** out_dev_ptr);
+void  bssm_cuda_free_mapped(void* host_ptr);
+
+/*
+ * Create a split GPU prefix context uploading ONLY layers `0..cfg->n_layers`
+ * (and optional embeddings when `emb_w != NULL`). Allocates O(1) VRAM arena
+ * strictly for those `cfg->n_layers` GPU-resident layers.
+ */
+BssmCudaContext* bssm_cuda_ctx_create_split(
+    const BssmCudaConfig* cfg,
+    const void* emb_w,
+    size_t emb_bytes,
+    uint32_t emb_dtype,
+    const BssmCudaLayerWeightsHost* gpu_layers,
+    size_t* out_vram_weights_bytes,
+    size_t* out_vram_arena_bytes
+);
+
+/*
+ * Run GPU prefix layers `0..cfg->n_layers` on one CUDA stream, reading the initial
+ * hidden vector from GPU embeddings (if uploaded) or `mapped_hidden_dev` (zero-copy),
+ * and writing the post-prefix hidden vector directly into `mapped_hidden_dev`
+ * (d_model * 4 bytes, e.g. 12-16 KB) before synchronizing.
+ */
+int bssm_cuda_forward_split_prefix(
+    BssmCudaContext* ctx,
+    uint32_t token_id,
+    float* mapped_hidden_dev
+);
+
 #ifdef __cplusplus
 }
 #endif
