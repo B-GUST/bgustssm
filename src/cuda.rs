@@ -1488,6 +1488,10 @@ impl HeterogeneousSplitModel {
         let mut used = 0usize;
         let mut count = 0usize;
         for i in 0..n_layers {
+            // Defer Sparse MoE layers (FLAG_HAS_MOE) to CPU AVX-512 + zero-copy NVMe mmap in-place.
+            if file.tensor_info(&format!("backbone.layers.{i}.moe.meta")).is_some() {
+                break;
+            }
             let prefix = format!("backbone.layers.{i}.");
             let layer_weight_bytes: usize = file
                 .tensors()
@@ -1523,7 +1527,11 @@ impl HeterogeneousSplitModel {
         let cpu = crate::model::MambaModel::from_bssm(file)?;
         let cfg = cpu.config().clone();
         let n_layers = cfg.n_layers as usize;
-        let gpu_layers = requested_gpu_layers.min(n_layers);
+        // Sparse MoE layers execute in-place on DDR5 AVX-512 + NVMe mmap via the CPU tail.
+        let first_moe_layer = (0..n_layers)
+            .find(|&i| cpu.file().tensor_info(&format!("backbone.layers.{i}.moe.meta")).is_some())
+            .unwrap_or(n_layers);
+        let gpu_layers = requested_gpu_layers.min(n_layers).min(first_moe_layer);
         let d_model = cfg.d_model as usize;
         let d_inner = cfg.d_inner().ok_or_else(|| anyhow!("d_inner overflow"))?;
         let d_state = cfg.d_state as usize;

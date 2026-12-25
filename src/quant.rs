@@ -614,6 +614,10 @@ pub fn should_quantize_tensor(name: &str, shape: &[u64]) -> bool {
         || name.ends_with(".mlp.gate_proj.weight")
         || name.ends_with(".mlp.up_proj.weight")
         || name.ends_with(".mlp.down_proj.weight")
+        || (name.contains(".moe.")
+            && (name.ends_with(".gate_proj.weight")
+                || name.ends_with(".up_proj.weight")
+                || name.ends_with(".down_proj.weight")))
         || name == "backbone.embeddings.weight"
         || name == "lm_head.weight"
 }

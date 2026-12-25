@@ -6,11 +6,12 @@
 use crate::format::DType;
 use crate::quant::{IQ4_XS_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK, QK_K};
 use anyhow::{bail, ensure, Result};
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
 
 extern "C" {
     fn bssm_simd_backend_name() -> *const c_char;
+    fn bssm_prefetch_mmap(ptr: *const c_void, len: usize);
     fn bssm_rmsnorm_f32(out: *mut f32, x: *const f32, weight: *const f32, n: usize, eps: f32);
     fn bssm_matvec_f32(out: *mut f32, weight: *const f32, x: *const f32, rows: usize, cols: usize);
     fn bssm_matvec_q8_0_f32(
@@ -104,6 +105,15 @@ pub fn simd_backend_name() -> &'static str {
     unsafe { CStr::from_ptr(bssm_simd_backend_name()) }
         .to_str()
         .unwrap_or("unknown")
+}
+
+/// Issue an asynchronous OS page-cache prefetch hint (`madvise(MADV_WILLNEED)`)
+/// for a zero-copy `mmap` weight slab (used by Colibri-MoE speculative next-layer prefetch).
+pub fn prefetch_mmap_slice(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    unsafe { bssm_prefetch_mmap(bytes.as_ptr() as *const c_void, bytes.len()) };
 }
 
 pub fn rmsnorm_f32(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<()> {

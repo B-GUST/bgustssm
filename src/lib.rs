@@ -13,12 +13,16 @@ pub mod llm_judge;
 pub mod matrix;
 pub mod mlops_sink;
 pub mod model;
+pub mod moe;
 pub mod pager;
 pub mod perplexity;
 pub mod quant;
 pub mod sampler;
 
-pub use arena::{SsmStateArena, SsmStateSnapshot};
+pub use arena::{
+    bf16_bits_to_f32, f32_to_bf16_bits, f32_to_fp16_bits, fp16_bits_to_f32,
+    CompressedSsmStateSnapshot, SsmStateArena, SsmStateSnapshot, StatePrecision,
+};
 pub use convert::convert_hf_dir_to_bssm;
 #[cfg(feature = "cuda")]
 pub use cuda::{
@@ -42,9 +46,12 @@ pub use matrix::{
 pub use format::{
     write_bssm_file, BssmFile, BssmStreamWriter, DType, FormatError, ModelArch, ModelConfig,
     TensorInfo, TensorInput, BSSM_MAGIC, BSSM_VERSION_V1, FLAG_HAS_HYBRID_ATTN, FLAG_HAS_MLP,
-    FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS, PAGE_ALIGNMENT,
+    FLAG_HAS_MOE, FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS, PAGE_ALIGNMENT,
 };
-pub use kernels::simd_backend_name;
+pub use kernels::{prefetch_mmap_slice, simd_backend_name};
+pub use moe::{
+    route_topk_softmax, MoeExpertNames, MoeExpertTier, MoeExpertTracker, MoeLayerNames, MoeStats,
+};
 pub use mlops_sink::{
     base64_encode, build_create_sql, build_eval_record, build_perplexity_create_sql,
     build_perplexity_record, persist_eval_report, persist_perplexity_report, EvalCaseSummary,

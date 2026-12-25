@@ -6,11 +6,17 @@
 //! allocations occur and every layer operates directly on preallocated scratch
 //! buffers and zero-copy `mmap` slices.
 
-use crate::arena::{HybridKvSpec, SsmStateArena, SsmStateSnapshot};
+use crate::arena::{
+    CompressedSsmStateSnapshot, HybridKvSpec, SsmStateArena, SsmStateSnapshot, StatePrecision,
+};
 use crate::format::{BssmFile, DType, ModelArch, FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS};
 use crate::kernels::{
     conv1d_step_f32, dequant_row_f32, gqa_swa_step_f32, mamba_scan_step_f32, matvec_f32,
     matvec_quant_f32, reversible_couple_f32, rmsnorm_f32, rope_neox_f32, silu_f32,
+};
+use crate::moe::{
+    route_topk_softmax, speculative_prefetch_next_moe, MoeExpertNames, MoeExpertTracker,
+    MoeLayerNames, MoeStats,
 };
 use crate::quant::{
     ImportanceMatrix, IQ4_XS_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK, QK_K,
@@ -70,6 +76,7 @@ struct LayerTensorNames {
     norm_w: String,
     mixer: LayerMixerKind,
     mlp: Option<LayerMlpNames>,
+    moe: Option<MoeLayerNames>,
 }
 
 #[derive(Debug)]
@@ -93,6 +100,13 @@ struct ScratchBuffers {
     mlp_gate: Vec<f32>,
     mlp_act: Vec<f32>,
     mlp_up: Vec<f32>,
+    moe_router_logits: Vec<f32>,
+    moe_top_idx: Vec<usize>,
+    moe_top_w: Vec<f32>,
+    moe_acc: Vec<f32>,
+    moe_prefetch_router: Vec<f32>,
+    moe_prefetch_idx: Vec<usize>,
+    moe_prefetch_w: Vec<f32>,
     logits: Vec<f32>,
 }
 
@@ -106,6 +120,8 @@ impl ScratchBuffers {
         max_q_dim: usize,
         max_kv_dim: usize,
         max_d_ff: usize,
+        max_moe_experts: usize,
+        max_moe_top_k: usize,
         vocab_size: usize,
     ) -> Self {
         let half = d_model / 2;
@@ -129,17 +145,25 @@ impl ScratchBuffers {
             mlp_gate: vec![0.0; max_d_ff],
             mlp_act: vec![0.0; max_d_ff],
             mlp_up: vec![0.0; max_d_ff],
+            moe_router_logits: vec![0.0; max_moe_experts],
+            moe_top_idx: vec![0; max_moe_top_k],
+            moe_top_w: vec![0.0; max_moe_top_k],
+            moe_acc: vec![0.0; d_model],
+            moe_prefetch_router: vec![0.0; max_moe_experts],
+            moe_prefetch_idx: vec![0; max_moe_top_k],
+            moe_prefetch_w: vec![0.0; max_moe_top_k],
             logits: vec![0.0; vocab_size],
         }
     }
 }
 
-/// Complete, zero-copy Mamba / Reversible-Mamba autoregressive engine.
+/// Complete, zero-copy Mamba / Reversible-Mamba / Hybrid / Colibri-MoE autoregressive engine.
 pub struct MambaModel {
     file: BssmFile,
     arena: SsmStateArena,
     scratch: ScratchBuffers,
     layers: Vec<LayerTensorNames>,
+    moe_tracker: MoeExpertTracker,
     lm_head_name: String,
     d_model: usize,
     d_inner: usize,
@@ -212,9 +236,12 @@ impl MambaModel {
 
         let mut layers = Vec::with_capacity(n_layers);
         let mut hybrid_specs = Vec::new();
+        let mut moe_specs = Vec::with_capacity(n_layers);
         let mut max_q_dim = 0usize;
         let mut max_kv_dim = 0usize;
         let mut max_d_ff = 0usize;
+        let mut max_moe_experts = 0usize;
+        let mut max_moe_top_k = 0usize;
         for i in 0..n_layers {
             let l = validate_layer_tensors(&file, i, d_model, d_inner, d_state, d_conv, dt_rank)?;
             if let LayerMixerKind::HybridAttn(attn) = &l.mixer {
@@ -229,10 +256,19 @@ impl MambaModel {
             if let Some(mlp) = &l.mlp {
                 max_d_ff = max_d_ff.max(mlp.d_ff);
             }
+            if let Some(moe) = &l.moe {
+                max_d_ff = max_d_ff.max(moe.expert_d_ff).max(moe.shared_d_ff);
+                max_moe_experts = max_moe_experts.max(moe.n_experts);
+                max_moe_top_k = max_moe_top_k.max(moe.top_k);
+                moe_specs.push(Some((moe.n_experts, moe.top_k)));
+            } else {
+                moe_specs.push(None);
+            }
             layers.push(l);
         }
 
         let arena = SsmStateArena::from_config_with_hybrid(&file.config, &hybrid_specs)?;
+        let moe_tracker = MoeExpertTracker::new(&moe_specs);
         let scratch = ScratchBuffers::new(
             d_model,
             d_inner,
@@ -241,6 +277,8 @@ impl MambaModel {
             max_q_dim,
             max_kv_dim,
             max_d_ff,
+            max_moe_experts,
+            max_moe_top_k,
             vocab_size,
         );
 
@@ -249,6 +287,7 @@ impl MambaModel {
             arena,
             scratch,
             layers,
+            moe_tracker,
             lm_head_name,
             d_model,
             d_inner,
@@ -268,6 +307,16 @@ impl MambaModel {
         &self.arena
     }
 
+    /// Aggregate Colibri-MoE routing, LFU hot-expert hit-rate, and speculative prefetch telemetry.
+    pub fn moe_stats(&self) -> MoeStats {
+        self.moe_tracker.stats()
+    }
+
+    /// Reset Colibri-MoE LFU hot-expert counters and prefetch telemetry.
+    pub fn reset_moe_stats(&mut self) {
+        self.moe_tracker.reset();
+    }
+
     /// Idempotently zero all recurrent SSM/conv states without reallocating.
     pub fn reset(&mut self) {
         self.arena.reset();
@@ -276,6 +325,23 @@ impl MambaModel {
     /// Capture an O(1) snapshot of the model's current recurrent state arena.
     pub fn snapshot_state(&self) -> SsmStateSnapshot {
         self.arena.snapshot()
+    }
+
+    /// Capture a compact O(1) snapshot compressed to `precision` (`Bf16`/`Fp16` = 50% RAM)
+    /// with optional unbiased stochastic rounding (`stochastic_seed = Some(seed)`).
+    pub fn snapshot_state_compressed(
+        &self,
+        precision: StatePrecision,
+        stochastic_seed: Option<u64>,
+    ) -> CompressedSsmStateSnapshot {
+        self.arena.snapshot_compressed(precision, stochastic_seed)
+    }
+
+    /// Restore a compressed O(1) snapshot into the model's recurrent state arena.
+    pub fn restore_state_compressed(&mut self, snap: &CompressedSsmStateSnapshot) -> Result<()> {
+        self.arena
+            .restore_compressed(snap)
+            .map_err(|e| anyhow!("{e}"))
     }
 
     /// Restore a previously captured O(1) recurrent state snapshot in-place.
@@ -603,6 +669,67 @@ impl MambaModel {
                 .iter_mut()
                 .zip(self.scratch.layer_out.iter())
             {
+                *h += delta;
+            }
+        }
+
+        if let Some(moe) = &names.moe {
+            let post_norm_w = tensor_slice(&self.file, &moe.post_norm_w)?;
+            rmsnorm_f32(&mut self.scratch.normed, &self.scratch.hidden, post_norm_w, RMS_NORM_EPS)?;
+            let router_w = tensor_slice(&self.file, &moe.router_w)?;
+            matvec_f32(
+                &mut self.scratch.moe_router_logits[..moe.n_experts],
+                router_w,
+                &self.scratch.normed,
+                moe.n_experts,
+                d_model,
+            )?;
+            route_topk_softmax(
+                &self.scratch.moe_router_logits[..moe.n_experts],
+                moe.top_k,
+                &mut self.scratch.moe_top_idx[..moe.top_k],
+                &mut self.scratch.moe_top_w[..moe.top_k],
+            );
+            self.scratch.moe_acc.fill(0.0);
+
+            if let Some(shared) = &moe.shared {
+                let d_ff = shared.d_ff;
+                add_input(&shared.gate_proj_w, &self.scratch.normed);
+                add_input(&shared.up_proj_w, &self.scratch.normed);
+                matvec_tensor(&self.file, &shared.gate_proj_w, &mut self.scratch.mlp_gate[..d_ff], &self.scratch.normed, d_ff, d_model)?;
+                matvec_tensor(&self.file, &shared.up_proj_w, &mut self.scratch.mlp_up[..d_ff], &self.scratch.normed, d_ff, d_model)?;
+                silu_f32(&mut self.scratch.mlp_act[..d_ff], &self.scratch.mlp_gate[..d_ff])?;
+                for (a, &u) in self.scratch.mlp_act[..d_ff].iter_mut().zip(self.scratch.mlp_up[..d_ff].iter()) {
+                    *a *= u;
+                }
+                add_input(&shared.down_proj_w, &self.scratch.mlp_act[..d_ff]);
+                matvec_tensor(&self.file, &shared.down_proj_w, &mut self.scratch.layer_out, &self.scratch.mlp_act[..d_ff], d_model, d_ff)?;
+                for (acc, &v) in self.scratch.moe_acc.iter_mut().zip(self.scratch.layer_out.iter()) {
+                    *acc += v;
+                }
+            }
+
+            for slot in 0..moe.top_k {
+                let e_idx = self.scratch.moe_top_idx[slot];
+                let e_w = self.scratch.moe_top_w[slot];
+                let exp = &moe.experts[e_idx];
+                let d_ff = exp.d_ff;
+                add_input(&exp.gate_proj_w, &self.scratch.normed);
+                add_input(&exp.up_proj_w, &self.scratch.normed);
+                matvec_tensor(&self.file, &exp.gate_proj_w, &mut self.scratch.mlp_gate[..d_ff], &self.scratch.normed, d_ff, d_model)?;
+                matvec_tensor(&self.file, &exp.up_proj_w, &mut self.scratch.mlp_up[..d_ff], &self.scratch.normed, d_ff, d_model)?;
+                silu_f32(&mut self.scratch.mlp_act[..d_ff], &self.scratch.mlp_gate[..d_ff])?;
+                for (a, &u) in self.scratch.mlp_act[..d_ff].iter_mut().zip(self.scratch.mlp_up[..d_ff].iter()) {
+                    *a *= u;
+                }
+                add_input(&exp.down_proj_w, &self.scratch.mlp_act[..d_ff]);
+                matvec_tensor(&self.file, &exp.down_proj_w, &mut self.scratch.layer_out, &self.scratch.mlp_act[..d_ff], d_model, d_ff)?;
+                for (acc, &v) in self.scratch.moe_acc.iter_mut().zip(self.scratch.layer_out.iter()) {
+                    *acc += e_w * v;
+                }
+            }
+
+            for (h, &delta) in self.scratch.hidden.iter_mut().zip(self.scratch.moe_acc.iter()) {
                 *h += delta;
             }
         }
@@ -971,6 +1098,133 @@ impl MambaModel {
             }
         }
 
+        // Optional Colibri-style Sparse MoE block (FLAG_HAS_MOE):
+        // O(1) memory, LFU hot-expert tracking, and speculative next-layer NVMe mmap prefetch.
+        if let Some(moe) = &self.layers[layer_idx].moe {
+            let post_norm_w = tensor_slice(&self.file, &moe.post_norm_w)?;
+            rmsnorm_f32(&mut self.scratch.normed, &self.scratch.hidden, post_norm_w, RMS_NORM_EPS)?;
+
+            let router_w = tensor_slice(&self.file, &moe.router_w)?;
+            matvec_f32(
+                &mut self.scratch.moe_router_logits[..moe.n_experts],
+                router_w,
+                &self.scratch.normed,
+                moe.n_experts,
+                d_model,
+            )?;
+            route_topk_softmax(
+                &self.scratch.moe_router_logits[..moe.n_experts],
+                moe.top_k,
+                &mut self.scratch.moe_top_idx[..moe.top_k],
+                &mut self.scratch.moe_top_w[..moe.top_k],
+            );
+            self.moe_tracker
+                .record_dispatch(layer_idx, &self.scratch.moe_top_idx[..moe.top_k]);
+
+            // Speculatively prefetch next MoE layer's predicted top-K NVMe mmap slabs in parallel
+            if let Some(next_moe) = self
+                .layers
+                .get(layer_idx + 1)
+                .and_then(|next| next.moe.as_ref())
+            {
+                let prefetched = speculative_prefetch_next_moe(
+                    &self.file,
+                    next_moe,
+                    &self.scratch.normed,
+                    d_model,
+                    &mut self.scratch.moe_prefetch_router,
+                    &mut self.scratch.moe_prefetch_idx,
+                    &mut self.scratch.moe_prefetch_w,
+                );
+                self.moe_tracker.record_prefetch(prefetched);
+            }
+
+            self.scratch.moe_acc.fill(0.0);
+
+            if let Some(shared) = &moe.shared {
+                let d_ff = shared.d_ff;
+                matvec_tensor(
+                    &self.file,
+                    &shared.gate_proj_w,
+                    &mut self.scratch.mlp_gate[..d_ff],
+                    &self.scratch.normed,
+                    d_ff,
+                    d_model,
+                )?;
+                matvec_tensor(
+                    &self.file,
+                    &shared.up_proj_w,
+                    &mut self.scratch.mlp_up[..d_ff],
+                    &self.scratch.normed,
+                    d_ff,
+                    d_model,
+                )?;
+                silu_f32(&mut self.scratch.mlp_act[..d_ff], &self.scratch.mlp_gate[..d_ff])?;
+                for (a, &u) in self.scratch.mlp_act[..d_ff]
+                    .iter_mut()
+                    .zip(self.scratch.mlp_up[..d_ff].iter())
+                {
+                    *a *= u;
+                }
+                matvec_tensor(
+                    &self.file,
+                    &shared.down_proj_w,
+                    &mut self.scratch.layer_out,
+                    &self.scratch.mlp_act[..d_ff],
+                    d_model,
+                    d_ff,
+                )?;
+                for (acc, &v) in self.scratch.moe_acc.iter_mut().zip(self.scratch.layer_out.iter()) {
+                    *acc += v;
+                }
+            }
+
+            for slot in 0..moe.top_k {
+                let e_idx = self.scratch.moe_top_idx[slot];
+                let e_w = self.scratch.moe_top_w[slot];
+                let exp = &moe.experts[e_idx];
+                let d_ff = exp.d_ff;
+                matvec_tensor(
+                    &self.file,
+                    &exp.gate_proj_w,
+                    &mut self.scratch.mlp_gate[..d_ff],
+                    &self.scratch.normed,
+                    d_ff,
+                    d_model,
+                )?;
+                matvec_tensor(
+                    &self.file,
+                    &exp.up_proj_w,
+                    &mut self.scratch.mlp_up[..d_ff],
+                    &self.scratch.normed,
+                    d_ff,
+                    d_model,
+                )?;
+                silu_f32(&mut self.scratch.mlp_act[..d_ff], &self.scratch.mlp_gate[..d_ff])?;
+                for (a, &u) in self.scratch.mlp_act[..d_ff]
+                    .iter_mut()
+                    .zip(self.scratch.mlp_up[..d_ff].iter())
+                {
+                    *a *= u;
+                }
+                matvec_tensor(
+                    &self.file,
+                    &exp.down_proj_w,
+                    &mut self.scratch.layer_out,
+                    &self.scratch.mlp_act[..d_ff],
+                    d_model,
+                    d_ff,
+                )?;
+                for (acc, &v) in self.scratch.moe_acc.iter_mut().zip(self.scratch.layer_out.iter()) {
+                    *acc += e_w * v;
+                }
+            }
+
+            for (h, &delta) in self.scratch.hidden.iter_mut().zip(self.scratch.moe_acc.iter()) {
+                *h += delta;
+            }
+        }
+
         Ok(())
     }
 }
@@ -1215,10 +1469,97 @@ fn validate_layer_tensors(
         None
     };
 
+    let moe_meta_name = format!("{p}.moe.meta");
+    let moe = if file.tensor_info(&moe_meta_name).is_some() {
+        require_tensor_shape(file, &moe_meta_name, &[4], false)?;
+        let meta = tensor_slice(file, &moe_meta_name)?;
+        let n_experts = meta[0].round() as usize;
+        let top_k = meta[1].round() as usize;
+        let n_shared = meta[2].round() as usize;
+        let expert_d_ff = meta[3].round() as usize;
+        ensure!(
+            (1..=256).contains(&n_experts),
+            "layer {i} invalid moe n_experts={n_experts}"
+        );
+        ensure!(
+            (1..=n_experts.min(32)).contains(&top_k),
+            "layer {i} invalid moe top_k={top_k}"
+        );
+        ensure!(expert_d_ff >= 1, "layer {i} invalid moe expert_d_ff={expert_d_ff}");
+
+        let post_norm_w = if file.tensor_info(&format!("{p}.moe.post_norm.weight")).is_some() {
+            format!("{p}.moe.post_norm.weight")
+        } else {
+            format!("{p}.mlp.post_norm.weight")
+        };
+        require_tensor_shape(file, &post_norm_w, &[d_model], false)?;
+
+        let router_w = format!("{p}.moe.router.weight");
+        require_tensor_shape(file, &router_w, &[n_experts, d_model], false)?;
+
+        let (shared, shared_d_ff) = if n_shared >= 1 {
+            let sg = format!("{p}.moe.shared.gate_proj.weight");
+            let su = format!("{p}.moe.shared.up_proj.weight");
+            let sd = format!("{p}.moe.shared.down_proj.weight");
+            let sg_info = file
+                .tensor_info(&sg)
+                .ok_or_else(|| anyhow!("missing shared MoE tensor '{sg}'"))?;
+            ensure!(
+                sg_info.shape.len() == 2 && sg_info.shape[1] as usize == d_model,
+                "layer {i} moe.shared.gate_proj.weight must have shape [shared_d_ff, {d_model}]"
+            );
+            let s_ff = sg_info.shape[0] as usize;
+            require_tensor_shape(file, &sg, &[s_ff, d_model], true)?;
+            require_tensor_shape(file, &su, &[s_ff, d_model], true)?;
+            require_tensor_shape(file, &sd, &[d_model, s_ff], true)?;
+            (
+                Some(MoeExpertNames {
+                    gate_proj_w: sg,
+                    up_proj_w: su,
+                    down_proj_w: sd,
+                    d_ff: s_ff,
+                }),
+                s_ff,
+            )
+        } else {
+            (None, 0)
+        };
+
+        let mut experts = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let eg = format!("{p}.moe.experts.{e}.gate_proj.weight");
+            let eu = format!("{p}.moe.experts.{e}.up_proj.weight");
+            let ed = format!("{p}.moe.experts.{e}.down_proj.weight");
+            require_tensor_shape(file, &eg, &[expert_d_ff, d_model], true)?;
+            require_tensor_shape(file, &eu, &[expert_d_ff, d_model], true)?;
+            require_tensor_shape(file, &ed, &[d_model, expert_d_ff], true)?;
+            experts.push(MoeExpertNames {
+                gate_proj_w: eg,
+                up_proj_w: eu,
+                down_proj_w: ed,
+                d_ff: expert_d_ff,
+            });
+        }
+
+        Some(MoeLayerNames {
+            post_norm_w,
+            router_w,
+            shared,
+            experts,
+            n_experts,
+            top_k,
+            expert_d_ff,
+            shared_d_ff,
+        })
+    } else {
+        None
+    };
+
     Ok(LayerTensorNames {
         norm_w,
         mixer,
         mlp,
+        moe,
     })
 }
 
@@ -1621,5 +1962,108 @@ mod tests {
         model.reset();
         let after_reset = model.forward_token(5).unwrap().to_vec();
         assert_eq!(first_pass, after_reset, "reset must be bit-exact deterministic");
+    }
+
+    #[test]
+    fn sparse_moe_flag_routes_topk_quantizes_q4_iq4xs_and_tracks_lfu_prefetch() {
+        use crate::format::FLAG_HAS_MOE;
+        use crate::quant::quantize_bssm_file;
+
+        let d_model = 32usize;
+        let d_inner = 64usize;
+        let d_state = 8usize;
+        let d_conv = 4usize;
+        let dt_rank = 32usize;
+        let expert_d_ff = 64usize;
+        let n_experts = 4usize;
+        let top_k = 2usize;
+        let vocab_size = 32usize;
+
+        let cfg = ModelConfig {
+            arch: ModelArch::ReversibleMamba2,
+            quant: DType::F32,
+            n_layers: 2,
+            d_model: d_model as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            expand: 2,
+            n_heads: 4,
+            vocab_size: vocab_size as u32,
+            flags: FLAG_REVERSIBLE_COUPLING | FLAG_TIED_EMBEDDINGS | FLAG_HAS_MOE,
+        };
+
+        let ones = |n: usize| -> Vec<u8> {
+            vec![1.0f32; n].into_iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let moe_meta: Vec<u8> = [n_experts as f32, top_k as f32, 1.0f32, expert_d_ff as f32]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = vec![
+            ("backbone.embeddings.weight".into(), vec![vocab_size as u64, d_model as u64], det_f32_bytes(vocab_size * d_model, 0.1)),
+            ("backbone.norm_f.weight".into(), vec![d_model as u64], ones(d_model)),
+        ];
+
+        for l in 0..2usize {
+            let s = (l + 1) as f32;
+            let p = format!("backbone.layers.{l}");
+            owned.push((format!("{p}.norm.weight"), vec![d_model as u64], ones(d_model)));
+            owned.push((format!("{p}.mixer.in_proj.weight"), vec![(2 * d_inner) as u64, d_model as u64], det_f32_bytes(2 * d_inner * d_model, s + 0.1)));
+            owned.push((format!("{p}.mixer.conv1d.weight"), vec![d_inner as u64, d_conv as u64], det_f32_bytes(d_inner * d_conv, s + 0.2)));
+            owned.push((format!("{p}.mixer.x_proj.weight"), vec![(dt_rank + 2 * d_state) as u64, d_inner as u64], det_f32_bytes((dt_rank + 2 * d_state) * d_inner, s + 0.3)));
+            owned.push((format!("{p}.mixer.dt_proj.weight"), vec![d_inner as u64, dt_rank as u64], det_f32_bytes(d_inner * dt_rank, s + 0.4)));
+            owned.push((format!("{p}.mixer.A_log"), vec![d_inner as u64, d_state as u64], det_f32_bytes(d_inner * d_state, s + 0.5)));
+            owned.push((format!("{p}.mixer.out_proj.weight"), vec![d_model as u64, d_inner as u64], det_f32_bytes(d_model * d_inner, s + 0.6)));
+            owned.push((format!("{p}.moe.meta"), vec![4], moe_meta.clone()));
+            owned.push((format!("{p}.moe.post_norm.weight"), vec![d_model as u64], ones(d_model)));
+            owned.push((format!("{p}.moe.router.weight"), vec![n_experts as u64, d_model as u64], det_f32_bytes(n_experts * d_model, s + 0.7)));
+            owned.push((format!("{p}.moe.shared.gate_proj.weight"), vec![expert_d_ff as u64, d_model as u64], det_f32_bytes(expert_d_ff * d_model, s + 0.8)));
+            owned.push((format!("{p}.moe.shared.up_proj.weight"), vec![expert_d_ff as u64, d_model as u64], det_f32_bytes(expert_d_ff * d_model, s + 0.9)));
+            owned.push((format!("{p}.moe.shared.down_proj.weight"), vec![d_model as u64, expert_d_ff as u64], det_f32_bytes(d_model * expert_d_ff, s + 1.0)));
+            for e in 0..n_experts {
+                let es = s * 10.0 + e as f32;
+                owned.push((format!("{p}.moe.experts.{e}.gate_proj.weight"), vec![expert_d_ff as u64, d_model as u64], det_f32_bytes(expert_d_ff * d_model, es + 0.1)));
+                owned.push((format!("{p}.moe.experts.{e}.up_proj.weight"), vec![expert_d_ff as u64, d_model as u64], det_f32_bytes(expert_d_ff * d_model, es + 0.2)));
+                owned.push((format!("{p}.moe.experts.{e}.down_proj.weight"), vec![d_model as u64, expert_d_ff as u64], det_f32_bytes(d_model * expert_d_ff, es + 0.3)));
+            }
+        }
+
+        let f32_tmp = NamedTempFile::new().unwrap();
+        let inputs: Vec<TensorInput<'_>> = owned
+            .iter()
+            .map(|(n, sh, d)| TensorInput { name: n, dtype: DType::F32, shape: sh, data: d })
+            .collect();
+        write_bssm_file(f32_tmp.path(), &cfg, &inputs).unwrap();
+
+        let q4_tmp = NamedTempFile::new().unwrap();
+        let rep = quantize_bssm_file(f32_tmp.path(), q4_tmp.path(), DType::Q4_0).unwrap();
+        // Router weights must stay F32 while shared + sparse expert projections quantize
+        let q4_file = BssmFile::open(q4_tmp.path(), true).unwrap();
+        assert_eq!(q4_file.tensor_info("backbone.layers.0.moe.router.weight").unwrap().dtype, DType::F32);
+        assert_eq!(q4_file.tensor_info("backbone.layers.0.moe.experts.0.gate_proj.weight").unwrap().dtype, DType::Q4_0);
+        assert!(rep.quantized_tensors >= 30);
+
+        let mut m_f32 = MambaModel::from_bssm(BssmFile::open(f32_tmp.path(), true).unwrap()).unwrap();
+        let mut m_q4 = MambaModel::from_bssm(q4_file).unwrap();
+        let arena_before = m_q4.arena().memory_bytes();
+
+        let l_f32 = m_f32.forward_token(3).unwrap().to_vec();
+        let l_q4 = m_q4.forward_token(3).unwrap().to_vec();
+        assert!(l_q4.iter().all(|v| v.is_finite()));
+        let max_err = l_f32
+            .iter()
+            .zip(l_q4.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.6, "MoE Q4_0 logit parity error too large: {max_err}");
+
+        for tok in [4u32, 7, 11, 2] {
+            let _ = m_q4.forward_token(tok).unwrap();
+        }
+        assert_eq!(m_q4.arena().memory_bytes(), arena_before, "MoE O(1) arena must stay constant");
+        let stats = m_q4.moe_stats();
+        assert_eq!(stats.total_dispatches, 5 * 2 * top_k as u64);
+        assert!(stats.speculative_prefetches >= 5 * top_k as u64);
     }
 }

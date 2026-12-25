@@ -1,3 +1,11 @@
+#if defined(__unix__) || defined(__APPLE__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include "ssm_kernels.h"
 
 #include <math.h>
@@ -584,4 +592,23 @@ void bssm_gqa_swa_step_f32(
             out_h[d] *= inv_sum;
         }
     }
+}
+
+void bssm_prefetch_mmap(const void* ptr, size_t len) {
+    if (ptr == NULL || len == 0) {
+        return;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) {
+        page_sz = 4096;
+    }
+    uintptr_t addr = (uintptr_t)ptr;
+    uintptr_t aligned = addr & ~((uintptr_t)page_sz - 1u);
+    size_t aligned_len = len + (size_t)(addr - aligned);
+    (void)madvise((void*)aligned, aligned_len, MADV_WILLNEED);
+#else
+    (void)ptr;
+    (void)len;
+#endif
 }
