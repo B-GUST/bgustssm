@@ -9,6 +9,8 @@ pub mod cuda;
 pub mod eval;
 pub mod format;
 pub mod kernels;
+pub mod llm_judge;
+pub mod matrix;
 pub mod mlops_sink;
 pub mod model;
 pub mod pager;
@@ -24,9 +26,18 @@ pub use cuda::{
     CudaPagedMambaModel, CudaPinnedBuffer, CudaStream, HeterogeneousSplitModel,
 };
 pub use eval::{
-    compare_reports, compute_repetition_ratio, evaluate_assertion, run_eval_suite, Assertion,
-    AssertionOutcome, CaseResult, CategorySummary, EvalCase, EvalComparison, EvalReport,
-    EvalStepper, EvalSuite,
+    build_report, case_verdict, compare_reports, compute_repetition_ratio, evaluate_assertion,
+    evaluate_rubric, evaluate_rubric_with_panel, run_eval_suite, run_suite, Assertion,
+    AssertionOutcome, CaseOutput, CaseResult, CategorySummary, EngineSource, EvalCase,
+    EvalComparison, EvalReport, EvalSource, EvalStepper, EvalSuite, RubricMode,
+};
+pub use llm_judge::{
+    api_key_from_env, chat_completion, ChatReply, JudgePanel, JudgeScore, JudgeSpec,
+    RubricVerdict,
+};
+pub use matrix::{
+    build_matrix_report, render_markdown, target_kind, target_name, JudgeCaseScore,
+    LlamaServerSource, MatrixCategory, MatrixReport, MatrixRow, MatrixSpec, MatrixTarget,
 };
 pub use format::{
     write_bssm_file, BssmFile, BssmStreamWriter, DType, FormatError, ModelArch, ModelConfig,

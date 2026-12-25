@@ -454,7 +454,7 @@ fn parse_endpoint(url: &str) -> Result<ParsedEndpoint> {
 }
 
 /// Split `host[:port]` (or `[v6]:port`) and build the `Host` header value.
-fn split_authority(authority: &str) -> Result<(String, u16, String)> {
+pub(crate) fn split_authority(authority: &str) -> Result<(String, u16, String)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
@@ -491,7 +491,7 @@ fn split_authority(authority: &str) -> Result<(String, u16, String)> {
 }
 
 /// Parse and range-check the port component of an endpoint authority.
-fn parse_port(port_text: &str, authority: &str) -> Result<u16> {
+pub(crate) fn parse_port(port_text: &str, authority: &str) -> Result<u16> {
     let port: u16 = port_text
         .parse()
         .map_err(|_| anyhow!("invalid port '{port_text}' in endpoint '{authority}'"))?;
@@ -513,12 +513,12 @@ fn normalize_sql_path(raw_path: &str) -> String {
 }
 
 /// `true` when the literal host is a link-local address (SSRF guard).
-fn is_blocked_host(host: &str) -> bool {
+pub(crate) fn is_blocked_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| is_link_local(&ip))
 }
 
 /// SSRF guard: `169.254.0.0/16`, IPv4-mapped equivalents, and `fe80::/10`.
-fn is_link_local(ip: &IpAddr) -> bool {
+pub(crate) fn is_link_local(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -656,10 +656,12 @@ fn ensure_surreal_ok(value: &serde_json::Value) -> Result<()> {
 }
 
 /// Parsed HTTP/1.1 message (start line, headers, body) for one `/sql` exchange.
-struct HttpMessage {
-    start_line: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+///
+/// Crate-visible so the LLM-judge client reuses this reader.
+pub(crate) struct HttpMessage {
+    pub(crate) start_line: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl HttpMessage {
@@ -673,7 +675,7 @@ impl HttpMessage {
 }
 
 /// Parse an HTTP status code from a `HTTP/1.1 200 OK` style start line.
-fn parse_status_code(start_line: &str) -> Result<u16> {
+pub(crate) fn parse_status_code(start_line: &str) -> Result<u16> {
     let code = start_line
         .split_whitespace()
         .nth(1)
@@ -686,7 +688,7 @@ fn parse_status_code(start_line: &str) -> Result<u16> {
 ///
 /// Bodies are delimited by `Content-Length`, `Transfer-Encoding: chunked`, or
 /// EOF; every read/write is bounded by [`IO_TIMEOUT`].
-fn read_http_message(stream: &mut TcpStream) -> Result<HttpMessage> {
+pub(crate) fn read_http_message(stream: &mut TcpStream) -> Result<HttpMessage> {
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -784,7 +786,7 @@ fn read_chunked_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>
 }
 
 /// Find `needle` inside `haystack`, returning its start offset.
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }

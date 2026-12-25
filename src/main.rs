@@ -1,12 +1,14 @@
 use anyhow::{anyhow, Result};
 use bgustssm::{
-    compare_reports, convert_hf_dir_to_bssm, persist_eval_report, persist_perplexity_report,
-    quantize_bssm_file_with_imatrix, run_eval_suite, run_perplexity, simd_backend_name, BssmFile,
-    DType, EvalReport, EvalStepper, EvalSuite, MambaModel, ModelArch, PagerConfig,
-    PerplexityConfig, Sampler, SamplingParams, SsmStateArena, SurrealSinkConfig, WeightPager,
+    build_matrix_report, compare_reports, convert_hf_dir_to_bssm, persist_eval_report,
+    persist_perplexity_report, quantize_bssm_file_with_imatrix, run_eval_suite, run_perplexity,
+    run_suite, simd_backend_name, BssmFile, DType, EngineSource, EvalReport, EvalStepper,
+    EvalSuite, LlamaServerSource, MambaModel, MatrixSpec, MatrixTarget, ModelArch, PagerConfig,
+    PerplexityConfig, RubricMode, Sampler, SamplingParams, SsmStateArena, SurrealSinkConfig,
+    WeightPager,
 };
 use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
@@ -214,6 +216,14 @@ enum Command {
         /// Optional run id linking the eval record with `mlops_runs.run_id`.
         #[arg(long)]
         run_id: Option<String>,
+        /// Optional matrix specification: evaluate the suite against several
+        /// targets (`.bssm` cpu/cuda and/or `llama-server` endpoints) and emit a
+        /// comparative JSON + Markdown table.
+        #[arg(long)]
+        matrix: Option<PathBuf>,
+        /// Optional output path for the Markdown comparative table.
+        #[arg(long)]
+        matrix_out_md: Option<PathBuf>,
     },
     /// Measure native perplexity (mean NLL, PPL, bits/byte) over a plain-text corpus.
     Perplexity {
@@ -635,7 +645,20 @@ fn main() -> Result<()> {
             surrealdb_url,
             experiment,
             run_id,
+            matrix,
+            matrix_out_md,
         } => {
+            if let Some(matrix_path) = &matrix {
+                return run_matrix(
+                    matrix_path,
+                    &suite,
+                    &out,
+                    &matrix_out_md,
+                    device,
+                    vram_mib,
+                    ram_mib,
+                );
+            }
             let eval_suite = EvalSuite::from_file(&suite)?;
             let file = BssmFile::open(&model, false)?;
             let tok = Tokenizer::from_file(&tokenizer)
@@ -801,6 +824,114 @@ fn main() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Run the comparison matrix over several targets and print the comparative
+/// table as JSON, optionally writing the Markdown rendering to disk.
+fn run_matrix(
+    matrix_path: &std::path::Path,
+    suite_path: &std::path::Path,
+    out: &Option<PathBuf>,
+    out_md: &Option<PathBuf>,
+    device: DeviceArg,
+    vram_mib: Option<usize>,
+    ram_mib: usize,
+) -> Result<()> {
+    let spec = MatrixSpec::from_file(matrix_path)?;
+    let suite = EvalSuite::from_file(suite_path)?;
+
+    let mut reports: Vec<EvalReport> = Vec::with_capacity(spec.targets.len());
+    for target in &spec.targets {
+        let report = match target {
+            MatrixTarget::Bssm {
+                model,
+                tokenizer,
+                device: target_device,
+                ..
+            } => {
+                let file = BssmFile::open(model, false)?;
+                let tok = Tokenizer::from_file(tokenizer)
+                    .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tokenizer.display()))?;
+                let effective = match target_device.as_deref() {
+                    None => device,
+                    Some("cpu") => DeviceArg::Cpu,
+                    Some("cuda") => DeviceArg::Cuda,
+                    Some(other) => {
+                        return Err(anyhow!(
+                            "matrix target device '{other}' must be 'cpu' or 'cuda'"
+                        ))
+                    }
+                };
+                match effective {
+                    DeviceArg::Cpu => {
+                        let mut engine = MambaModel::from_bssm(file)?;
+                        let backend = format!("cpu/{}", simd_backend_name());
+                        let mut source = EngineSource::new(&mut engine, &tok, backend);
+                        run_suite(&suite, model, &mut source, RubricMode::Deferred)?
+                    }
+                    DeviceArg::Cuda => {
+                        #[cfg(feature = "cuda")]
+                        {
+                            let info = bgustssm::cuda_device_info()?;
+                            if let Some(v_mib) = vram_mib {
+                                let mut engine = bgustssm::CudaPagedMambaModel::from_bssm_paged(
+                                    &file,
+                                    PagerConfig {
+                                        vram_budget_bytes: v_mib * 1024 * 1024,
+                                        ram_budget_bytes: ram_mib * 1024 * 1024,
+                                        prefetch_depth: 1,
+                                    },
+                                )?;
+                                let backend = format!("cuda-paged/{} ({v_mib}MiB)", info.name);
+                                let mut source = EngineSource::new(&mut engine, &tok, backend);
+                                run_suite(&suite, model, &mut source, RubricMode::Deferred)?
+                            } else {
+                                let mut engine = bgustssm::CudaMambaModel::from_bssm(&file)?;
+                                let backend = format!("cuda/{}", info.name);
+                                let mut source = EngineSource::new(&mut engine, &tok, backend);
+                                run_suite(&suite, model, &mut source, RubricMode::Deferred)?
+                            }
+                        }
+                        #[cfg(not(feature = "cuda"))]
+                        {
+                            let _ = (vram_mib, ram_mib);
+                            return Err(anyhow!(
+                                "bgustssm was built without CUDA support; rebuild with `--features cuda`"
+                            ));
+                        }
+                    }
+                }
+            }
+            MatrixTarget::LlamaServer { name, .. } => {
+                let mut source = LlamaServerSource::from_target(target)?;
+                run_suite(&suite, Path::new(name), &mut source, RubricMode::Deferred)?
+            }
+        };
+        reports.push(report);
+    }
+
+    let report = build_matrix_report(&spec.name, &suite, &spec.targets, &reports)?;
+
+    if let Some(out_path) = out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out_path, serde_json::to_string_pretty(&report)?)?;
+    }
+    if let Some(md_path) = out_md {
+        if let Some(parent) = md_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(md_path, &report.markdown)?;
+    }
+
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    eprintln!("[bgustssm] matrix '{}' compared {} targets", spec.name, spec.targets.len());
     Ok(())
 }
 
