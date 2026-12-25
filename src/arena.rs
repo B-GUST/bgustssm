@@ -22,6 +22,27 @@ struct KvSlotLayout {
     len: usize,
 }
 
+/// Immutable O(1) snapshot of the recurrent state arena ("Git for Neural States").
+#[derive(Debug, Clone, PartialEq)]
+pub struct SsmStateSnapshot {
+    pub conv_states: Vec<f32>,
+    pub ssm_states: Vec<f32>,
+    pub k_rings: Vec<f32>,
+    pub v_rings: Vec<f32>,
+    pub steps_processed: u64,
+}
+
+impl SsmStateSnapshot {
+    /// Exact memory footprint of this state snapshot in bytes.
+    pub fn memory_bytes(&self) -> usize {
+        (self.conv_states.len()
+            + self.ssm_states.len()
+            + self.k_rings.len()
+            + self.v_rings.len())
+            * std::mem::size_of::<f32>()
+    }
+}
+
 /// Contiguous, pre-allocated recurrent state across all SSM and hybrid SWA layers.
 #[derive(Debug, Clone)]
 pub struct SsmStateArena {
@@ -194,6 +215,37 @@ impl SsmStateArena {
         self.v_rings.fill(0.0);
         self.steps_processed = 0;
     }
+
+    /// Capture an exact O(1) snapshot of all recurrent SSM/Conv1D and SWA KV ring states.
+    pub fn snapshot(&self) -> SsmStateSnapshot {
+        SsmStateSnapshot {
+            conv_states: self.conv_states.clone(),
+            ssm_states: self.ssm_states.clone(),
+            k_rings: self.k_rings.clone(),
+            v_rings: self.v_rings.clone(),
+            steps_processed: self.steps_processed,
+        }
+    }
+
+    /// Restore a previously captured [`SsmStateSnapshot`] in-place (zero reallocation).
+    pub fn restore(&mut self, snap: &SsmStateSnapshot) -> Result<(), FormatError> {
+        if snap.conv_states.len() != self.conv_states.len()
+            || snap.ssm_states.len() != self.ssm_states.len()
+            || snap.k_rings.len() != self.k_rings.len()
+            || snap.v_rings.len() != self.v_rings.len()
+        {
+            return Err(FormatError::InvalidHyperparam {
+                field: "state_snapshot",
+                detail: "snapshot buffer dimensions do not match active arena",
+            });
+        }
+        self.conv_states.copy_from_slice(&snap.conv_states);
+        self.ssm_states.copy_from_slice(&snap.ssm_states);
+        self.k_rings.copy_from_slice(&snap.k_rings);
+        self.v_rings.copy_from_slice(&snap.v_rings);
+        self.steps_processed = snap.steps_processed;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -256,5 +308,29 @@ mod tests {
         let (conv0, ssm0) = arena.layer_states_mut(0).unwrap();
         assert!(conv0.iter().all(|&v| v == 0.0));
         assert!(ssm0.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn arena_snapshot_and_restore_preserves_exact_state() {
+        let cfg = test_cfg(2, 4, 4, 4);
+        let mut arena = SsmStateArena::from_config(&cfg).unwrap();
+        {
+            let (conv0, ssm0) = arena.layer_states_mut(0).unwrap();
+            conv0.fill(3.25);
+            ssm0.fill(-1.75);
+        }
+        arena.record_step();
+        let snap = arena.snapshot();
+        assert_eq!(snap.memory_bytes(), arena.memory_bytes());
+        assert_eq!(snap.steps_processed, 1);
+
+        arena.reset();
+        assert_eq!(arena.steps_processed(), 0);
+
+        arena.restore(&snap).unwrap();
+        assert_eq!(arena.steps_processed(), 1);
+        let (conv0, ssm0) = arena.layer_states_mut(0).unwrap();
+        assert!(conv0.iter().all(|&v| (v - 3.25).abs() < 1e-6));
+        assert!(ssm0.iter().all(|&v| (v + 1.75).abs() < 1e-6));
     }
 }

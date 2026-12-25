@@ -6,7 +6,7 @@
 //! allocations occur and every layer operates directly on preallocated scratch
 //! buffers and zero-copy `mmap` slices.
 
-use crate::arena::{HybridKvSpec, SsmStateArena};
+use crate::arena::{HybridKvSpec, SsmStateArena, SsmStateSnapshot};
 use crate::format::{BssmFile, DType, ModelArch, FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS};
 use crate::kernels::{
     conv1d_step_f32, dequant_row_f32, gqa_swa_step_f32, mamba_scan_step_f32, matvec_f32,
@@ -271,6 +271,18 @@ impl MambaModel {
     /// Idempotently zero all recurrent SSM/conv states without reallocating.
     pub fn reset(&mut self) {
         self.arena.reset();
+    }
+
+    /// Capture an O(1) snapshot of the model's current recurrent state arena.
+    pub fn snapshot_state(&self) -> SsmStateSnapshot {
+        self.arena.snapshot()
+    }
+
+    /// Restore a previously captured O(1) recurrent state snapshot in-place.
+    pub fn restore_state(&mut self, snap: &SsmStateSnapshot) -> Result<()> {
+        self.arena
+            .restore(snap)
+            .map_err(|e| anyhow!("failed to restore SSM state snapshot: {e}"))
     }
 
     /// Collect per-column activation importance statistics (`E[a_j^2]`) across all

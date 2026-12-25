@@ -18,7 +18,7 @@ pub mod perplexity;
 pub mod quant;
 pub mod sampler;
 
-pub use arena::SsmStateArena;
+pub use arena::{SsmStateArena, SsmStateSnapshot};
 pub use convert::convert_hf_dir_to_bssm;
 #[cfg(feature = "cuda")]
 pub use cuda::{
