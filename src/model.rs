@@ -317,6 +317,46 @@ impl MambaModel {
         self.moe_tracker.reset();
     }
 
+    /// Advise the OS page cache (`MADV_COLD`/`MADV_DONTNEED`) to demote or drop idle
+    /// `.bssm` `mmap` weight slabs (cold MoE experts, or all non-embedding slabs when
+    /// `aggressive == true`), relieving host RAM without unloading the model.
+    pub fn tune_idle_pages(&self, aggressive: bool) -> usize {
+        let mut released = 0usize;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if let Some(moe) = &layer.moe {
+                released += crate::moe::release_cold_experts_mmap(
+                    &self.file,
+                    moe,
+                    &self.moe_tracker,
+                    layer_idx,
+                    aggressive,
+                );
+            }
+        }
+        if aggressive {
+            for info in self.file.tensors() {
+                if info.name == "backbone.embeddings.weight" || info.name == "lm_head.weight" {
+                    continue;
+                }
+                if let Some(bytes) = self.file.tensor_bytes(&info.name) {
+                    crate::kernels::release_idle_mmap_slice(bytes, true);
+                    released += 1;
+                }
+            }
+        }
+        released
+    }
+
+    /// Quantize the live O(1) recurrent state arena in-place to `precision` (`Bf16`/`Fp16`)
+    /// with optional unbiased stochastic rounding (memory-pressure / calibration mode).
+    pub fn compress_arena_in_place(
+        &mut self,
+        precision: StatePrecision,
+        stochastic_seed: Option<u64>,
+    ) {
+        self.arena.quantize_states_in_place(precision, stochastic_seed);
+    }
+
     /// Idempotently zero all recurrent SSM/conv states without reallocating.
     pub fn reset(&mut self) {
         self.arena.reset();

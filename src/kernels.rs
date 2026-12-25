@@ -12,6 +12,7 @@ use std::os::raw::c_char;
 extern "C" {
     fn bssm_simd_backend_name() -> *const c_char;
     fn bssm_prefetch_mmap(ptr: *const c_void, len: usize);
+    fn bssm_release_idle_mmap(ptr: *const c_void, len: usize, aggressive: std::os::raw::c_int);
     fn bssm_rmsnorm_f32(out: *mut f32, x: *const f32, weight: *const f32, n: usize, eps: f32);
     fn bssm_matvec_f32(out: *mut f32, weight: *const f32, x: *const f32, rows: usize, cols: usize);
     fn bssm_matvec_q8_0_f32(
@@ -114,6 +115,21 @@ pub fn prefetch_mmap_slice(bytes: &[u8]) {
         return;
     }
     unsafe { bssm_prefetch_mmap(bytes.as_ptr() as *const c_void, bytes.len()) };
+}
+
+/// Advise the OS page cache to demote (`MADV_COLD`) or drop (`MADV_DONTNEED`, when
+/// `aggressive == true`) idle read-only `.bssm` `mmap` weight pages to reclaim host RAM.
+pub fn release_idle_mmap_slice(bytes: &[u8], aggressive: bool) {
+    if bytes.is_empty() {
+        return;
+    }
+    unsafe {
+        bssm_release_idle_mmap(
+            bytes.as_ptr() as *const c_void,
+            bytes.len(),
+            std::os::raw::c_int::from(aggressive),
+        )
+    };
 }
 
 pub fn rmsnorm_f32(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<()> {

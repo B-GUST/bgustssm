@@ -612,3 +612,31 @@ void bssm_prefetch_mmap(const void* ptr, size_t len) {
     (void)len;
 #endif
 }
+
+void bssm_release_idle_mmap(const void* ptr, size_t len, int aggressive) {
+    if (ptr == NULL || len == 0) {
+        return;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) {
+        page_sz = 4096;
+    }
+    uintptr_t addr = (uintptr_t)ptr;
+    uintptr_t aligned = addr & ~((uintptr_t)page_sz - 1u);
+    size_t aligned_len = len + (size_t)(addr - aligned);
+    int advice = MADV_DONTNEED;
+#if defined(MADV_COLD)
+    if (!aggressive) {
+        advice = MADV_COLD;
+    }
+#else
+    (void)aggressive;
+#endif
+    (void)madvise((void*)aligned, aligned_len, advice);
+#else
+    (void)ptr;
+    (void)len;
+    (void)aggressive;
+#endif
+}

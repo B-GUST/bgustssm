@@ -6,6 +6,7 @@
 //! asynchronous H2D DMA transfers (`cudaMemcpyAsync` under `--features cuda`).
 
 use crate::format::BssmFile;
+use crate::kernels::release_idle_mmap_slice;
 use anyhow::{anyhow, ensure, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -53,6 +54,7 @@ pub struct PagerStats {
     pub nvme_faults: u64,
     pub vram_evictions: u64,
     pub ram_evictions: u64,
+    pub idle_pages_released: u64,
     pub h2d_bytes_transferred: u64,
     pub nvme_bytes_read: u64,
     pub vram_used_bytes: usize,
@@ -158,7 +160,8 @@ impl<V: ByteLen> TierCache<V> {
         used: &mut usize,
         evictions: &mut u64,
         pinned: &HashSet<usize>,
-    ) -> Result<()> {
+    ) -> Result<Vec<usize>> {
+        let mut evicted_ids = Vec::new();
         while *used + needed > self.budget {
             let pos = self.lru.iter().position(|id| !pinned.contains(id)).ok_or_else(|| {
                 anyhow!(
@@ -171,9 +174,10 @@ impl<V: ByteLen> TierCache<V> {
             if let Some(buf) = self.slots.remove(&victim) {
                 *used = used.saturating_sub(buf.byte_len());
                 *evictions += 1;
+                evicted_ids.push(victim);
             }
         }
-        Ok(())
+        Ok(evicted_ids)
     }
 
     fn insert(&mut self, id: usize, val: V, used: &mut usize) {
@@ -276,6 +280,23 @@ impl<'a> WeightPager<'a> {
         self.pinned.remove(&id);
     }
 
+    /// Explicitly demote (`MADV_COLD`) or drop (`MADV_DONTNEED`, when `aggressive == true`)
+    /// OS page-cache pages for all unpinned tensors currently residing only in Tier 2 (`NvmeMmap`).
+    pub fn tune_idle_pages(&mut self, aggressive: bool) -> usize {
+        let mut tuned = 0usize;
+        for (id, entry) in self.catalog.iter().enumerate() {
+            if self.pinned.contains(&id) || self.vram.contains(id) || self.ram.contains(id) {
+                continue;
+            }
+            if let Some(bytes) = self.file.tensor_bytes(&entry.name) {
+                release_idle_mmap_slice(bytes, aggressive);
+                self.stats.idle_pages_released += 1;
+                tuned += 1;
+            }
+        }
+        tuned
+    }
+
     /// Ensure tensor `id` is staged in Tier 1 (`PinnedRam`), reading from Tier 2 (`NvmeMmap`)
     /// and evicting unpinned LRU entries if required.
     pub fn fetch_to_ram(&mut self, id: usize) -> Result<&[u8]> {
@@ -294,12 +315,18 @@ impl<'a> WeightPager<'a> {
             self.cfg.ram_budget_bytes
         );
 
-        self.ram.evict_for(
+        let evicted = self.ram.evict_for(
             needed,
             &mut self.stats.ram_used_bytes,
             &mut self.stats.ram_evictions,
             &self.pinned,
         )?;
+        for victim_id in evicted {
+            if let Some(bytes) = self.file.tensor_bytes(&self.catalog[victim_id].name) {
+                release_idle_mmap_slice(bytes, false);
+                self.stats.idle_pages_released += 1;
+            }
+        }
 
         let src = self
             .file
@@ -333,7 +360,7 @@ impl<'a> WeightPager<'a> {
 
         // Stage into Tier 1 Pinned RAM first (async DMA requires pinned host staging)
         let _ = self.fetch_to_ram(id)?;
-        self.vram.evict_for(
+        let _ = self.vram.evict_for(
             needed,
             &mut self.stats.vram_used_bytes,
             &mut self.stats.vram_evictions,

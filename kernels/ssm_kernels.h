@@ -166,6 +166,10 @@ void bssm_gqa_swa_step_f32(
 /* Advise OS page cache to asynchronously prefetch a mapped .bssm slab (Colibri-MoE cold experts). */
 void bssm_prefetch_mmap(const void* ptr, size_t len);
 
+/* Advise OS page cache to demote (`MADV_COLD`) or drop (`MADV_DONTNEED`, when aggressive != 0)
+ * idle clean file-backed `.bssm` pages to relieve host RAM pressure. */
+void bssm_release_idle_mmap(const void* ptr, size_t len, int aggressive);
+
 /* Returns active SIMD backend name ("avx512", "avx2", or "scalar"). */
 const char* bssm_simd_backend_name(void);
 

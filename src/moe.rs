@@ -11,7 +11,7 @@
 //!   `backbone.layers.{i}.moe.experts.{e}.{gate,up,down}_proj.weight`
 
 use crate::format::BssmFile;
-use crate::kernels::{matvec_f32, prefetch_mmap_slice};
+use crate::kernels::{matvec_f32, prefetch_mmap_slice, release_idle_mmap_slice};
 use serde::{Deserialize, Serialize};
 
 /// Execution/residency tier assigned to an individual MoE expert.
@@ -173,6 +173,19 @@ impl MoeExpertTracker {
         self.stats.clone()
     }
 
+    /// Return the current LFU residency tier of `expert_idx` in `layer_idx`.
+    pub fn tier_of(&self, layer_idx: usize, expert_idx: usize) -> MoeExpertTier {
+        match self.layers.get(layer_idx).and_then(|opt| opt.as_ref()) {
+            Some(tracker) if tracker.hot_set.get(expert_idx).copied().unwrap_or(false) => {
+                MoeExpertTier::HotVram
+            }
+            Some(tracker) if tracker.counts.get(expert_idx).copied().unwrap_or(0) > 0 => {
+                MoeExpertTier::WarmRam
+            }
+            _ => MoeExpertTier::ColdNvme,
+        }
+    }
+
     pub fn reset(&mut self) {
         for tracker in self.layers.iter_mut().flatten() {
             tracker.reset();
@@ -264,6 +277,30 @@ pub fn speculative_prefetch_next_moe(
         }
     }
     count
+}
+
+/// Advise the OS page cache (`MADV_COLD`/`MADV_DONTNEED`) to demote or drop idle
+/// `.bssm` `mmap` weight slabs for MoE experts that are NOT in the LFU hot-set.
+pub fn release_cold_experts_mmap(
+    file: &BssmFile,
+    moe: &MoeLayerNames,
+    tracker: &MoeExpertTracker,
+    layer_idx: usize,
+    aggressive: bool,
+) -> usize {
+    let mut released = 0usize;
+    for (e_idx, exp) in moe.experts.iter().enumerate() {
+        if tracker.tier_of(layer_idx, e_idx) == MoeExpertTier::HotVram {
+            continue;
+        }
+        for name in [&exp.gate_proj_w, &exp.up_proj_w, &exp.down_proj_w] {
+            if let Some(bytes) = file.tensor_bytes(name) {
+                release_idle_mmap_slice(bytes, aggressive);
+            }
+        }
+        released += 1;
+    }
+    released
 }
 
 #[cfg(test)]
