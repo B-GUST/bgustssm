@@ -4,7 +4,7 @@
 
 **Minimalist 100% Rust + C11 AVX-512 + CUDA `sm_89` inference engine for Hybrid Mamba-2 + GQA Sliding-Window Attention, Reversible SSMs, and Sparse MoE (`.bssm` v1) with constant $O(1)$ state memory.**
 
-> **Try & Explore on Hugging Face:** Open the interactive [**`BGUST/bgustssm-playground` Space**](https://huggingface.co/spaces/BGUST/bgustssm-playground) (benchmarks, execution telemetry & live `bgustinfer` connector) or download our optimized **290.9 MiB `IQ4_XS` + `imatrix`** Hybrid 1:2 Mamba-2 checkpoint from [**`BGUST/qwen2.5-0.5b-hybrid12-iq4xs-bssm`**](https://huggingface.co/BGUST/qwen2.5-0.5b-hybrid12-iq4xs-bssm) to run locally with zero Python dependencies.
+> **Try & Explore on Hugging Face:** Open the interactive [**`BGUST/bgustssm-playground` Space**](https://huggingface.co/spaces/BGUST/bgustssm-playground) (interactive benchmark charts, verified `bgustssm` execution telemetry & outputs) or download our optimized **290.9 MiB `IQ4_XS` + `imatrix`** Hybrid 1:2 Mamba-2 checkpoint from [**`BGUST/qwen2.5-0.5b-hybrid12-iq4xs-bssm`**](https://huggingface.co/BGUST/qwen2.5-0.5b-hybrid12-iq4xs-bssm) to run locally with zero Python dependencies.
 
 ---
 
